@@ -19,7 +19,7 @@ struct ReminderLists: AsyncParsableCommand {
             Sorted by title as calendars are. open is how many reminders in the list are not completed. \
             `iris reminders list` reads the reminders, `iris reminders add`, `update`, `complete` and `delete` \
             add, change, complete and delete one. The first run asks for Reminders access; \
-            a prompt not answered within \(reminderPromptSeconds) seconds is an error, and the call can be \
+            a prompt not answered within \(accessPromptSeconds) seconds is an error, and the call can be \
             repeated once it is answered. A denial is changed under System Settings › Privacy & Security › Reminders.
             """
     )
@@ -373,8 +373,8 @@ func reminderISO(_ date: Date) -> String {
     iso(Date(timeIntervalSince1970: TimeInterval(wholeSecond(date))))
 }
 
-/// How long a person at the Mac has to answer the Reminders prompt before the command gives up.
-let reminderPromptSeconds = 30
+/// How long a person at the Mac has to answer the Reminders or Contacts prompt before the command gives up.
+let accessPromptSeconds = 30
 
 func grantedReminderStore() async throws -> EKEventStore {
     let store = EKEventStore()
@@ -382,7 +382,7 @@ func grantedReminderStore() async throws -> EKEventStore {
     case .fullAccess:
         return store
     case .notDetermined:
-        if try await reminderAccess(within: Double(reminderPromptSeconds), { try await store.requestFullAccessToReminders() }) {
+        if try await promptAccess("Reminders", within: Double(accessPromptSeconds), { try await store.requestFullAccessToReminders() }) {
             return store
         }
     default:
@@ -391,9 +391,10 @@ func grantedReminderStore() async throws -> EKEventStore {
     throw IrisError("reminders access denied; allow Iris under System Settings › Privacy & Security › Reminders")
 }
 
-/// The answer to `request`, which asks for access. An unanswered prompt keeps the request waiting for as long
-/// as it is on screen, so after `seconds` this gives up with an error and leaves the request behind.
-func reminderAccess(within seconds: Double, _ request: @escaping @Sendable () async throws -> Bool) async throws -> Bool {
+/// The answer to `request`, which asks for access to `app`. An unanswered prompt keeps the request waiting for as
+/// long as it is on screen, so after `seconds` this gives up with an error and leaves the request behind.
+func promptAccess(_ app: String, within seconds: Double,
+                  _ request: @escaping @Sendable () async throws -> Bool) async throws -> Bool {
     let answered = OSAllocatedUnfairLock(initialState: false)
     return try await withCheckedThrowingContinuation { continuation in
         // Whichever comes first, the answer or the time limit, resumes; the other is ignored.
@@ -409,8 +410,8 @@ func reminderAccess(within seconds: Double, _ request: @escaping @Sendable () as
             do { finish(.success(try await request())) } catch { finish(.failure(error)) }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
-            finish(.failure(IrisError("Reminders access was not answered within \(Int(seconds)) seconds: a prompt "
-                + "asking to give Iris access to Reminders is waiting on this Mac's screen; repeat the call once it is answered")))
+            finish(.failure(IrisError("\(app) access was not answered within \(Int(seconds)) seconds: a prompt "
+                + "asking to give Iris access to \(app) is waiting on this Mac's screen; repeat the call once it is answered")))
         }
     }
 }

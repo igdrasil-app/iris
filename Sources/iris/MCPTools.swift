@@ -1,6 +1,6 @@
 import Foundation
 
-// Each tool is one calendar, notes or reminders command. The table below is the only place a tool's parameters
+// Each tool is one calendar, notes, reminders or contacts command. The table below is the only place a tool's parameters
 // live: it produces the JSON schema the host reads and the command line the call runs, so
 // a new command option needs a new row here to reach MCP.
 
@@ -285,5 +285,19 @@ let tools: [Tool] = [
          command: ["reminders", "delete"], scope: .lists, parameters: [
         Parameter(name: "id", kind: .positional, description: "Reminder id, from reminders.", required: true),
         notRepeatingParameter,
+    ]),
+
+    // Contacts has no scope key yet, so these are never offered over HTTP.
+    Tool(name: "contacts",
+         description: "Find Apple Contacts, read only: id, name, givenName, familyName, organization, emails, phones; every key always there, null when empty. name is the full name as Contacts shows it, for a company card the company, else the first email or phone. emails and phones: [] or [{label, value}], label home, work, mobile and so on, or null. A query with @ matches an email address; digits, spaces and + - ( ) . with at least 3 digits match a phone number; anything else matches a name, which can hold several words. Sorted by name ignoring case, then id.",
+         command: ["contacts", "search"], scope: nil, parameters: [
+        Parameter(name: "query", kind: .positional, description: "A name, an email address or a phone number. Not empty.", required: true),
+        Parameter(name: "limit", kind: .integer, description: "At most this many contacts, 1 to 200. Default: 25."),
+    ]),
+
+    Tool(name: "show_contact",
+         description: "Show one Apple Contact, read only: the keys of contacts, and jobTitle, nickname, addresses ([] or [{label, street, city, state, postalCode, country}]) and birthday (YYYY-MM-DD, or --MM-DD when the year is not set); every key always there, null when empty. A contact's note and image are never read.",
+         command: ["contacts", "show"], scope: nil, parameters: [
+        Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
     ]),
 ]

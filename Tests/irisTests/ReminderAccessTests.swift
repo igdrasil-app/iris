@@ -13,7 +13,7 @@ final class ReminderAccessTests: XCTestCase {
         defer { reply.cancel() }
         let start = Date()
         do {
-            _ = try await reminderAccess(within: 0.2) { try await reply.value }
+            _ = try await promptAccess("Reminders", within: 0.2) { try await reply.value }
             XCTFail("an unanswered request must not answer")
         } catch {
             XCTAssertTrue("\(error)".contains("waiting on this Mac's screen"), "\(error)")
@@ -25,9 +25,9 @@ final class ReminderAccessTests: XCTestCase {
     }
 
     func testAnAnswerIsPassedOn() async throws {
-        let granted = try await reminderAccess(within: 5) { true }
+        let granted = try await promptAccess("Reminders", within: 5) { true }
         XCTAssertTrue(granted)
-        let refused = try await reminderAccess(within: 5) { false }
+        let refused = try await promptAccess("Reminders", within: 5) { false }
         XCTAssertFalse(refused)
     }
 }

@@ -4,10 +4,10 @@ import Foundation
 struct MCP: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "mcp",
-        abstract: "Serve the calendar, notes and reminders commands as MCP tools over stdio, or the read tools (and, if turned on, the calendar and reminder writes) over HTTP.",
+        abstract: "Serve the calendar, notes, reminders and contacts commands as MCP tools over stdio, or the read tools (and, if turned on, the calendar and reminder writes) over HTTP.",
         // Lines stay under 80 columns: help wraps at 80 when piped, and a wrapped command no longer pastes.
         discussion: """
-            Hosts start this, not people. Tools: calendars, events, add_event, update_event, delete_event, note_folders, notes, search_notes, show_note, reminder_lists, reminders, add_reminder, update_reminder, complete_reminder, delete_reminder, with the fields of the commands. A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Each host adds iris with its own line; Claude Code, Codex and Grok CLI:
+            Hosts start this, not people. Tools: calendars, events, add_event, update_event, delete_event, note_folders, notes, search_notes, show_note, reminder_lists, reminders, add_reminder, update_reminder, complete_reminder, delete_reminder, contacts, show_contact, with the fields of the commands. Contacts are read only and offered over stdio only, never over HTTP. A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Each host adds iris with its own line; Claude Code, Codex and Grok CLI:
 
               claude mcp add --scope user iris -- iris mcp
               codex mcp add iris -- iris mcp
@@ -161,6 +161,8 @@ private let instructions = """
     reminder needs occurrence, its current due date, and it stays open, due on its next occurrence, \
     unless that was the last one of a series that ends, which completes the reminder itself; \
     a reminder's due date and time are as kept in the reminder, and its at is the moment in the Mac's zone. \
+    Apple Contacts are read only, where contacts and show_contact are offered (over stdio only for now): \
+    contacts finds a contact and its id by name, email address or phone number; show_contact gives the rest of the card. \
     Dates in: 2026-10-13, 2026-10-13T09:00 (local time), or ISO 8601 with an offset or Z; \
     a bare date given as an end (to, end, until) includes that whole day. Dates out: ISO 8601 in the Mac's zone. \
     Changing or deleting a recurring event needs occurrence (one occurrence) or span future (the whole series). \
