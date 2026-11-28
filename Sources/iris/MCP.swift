@@ -279,8 +279,9 @@ func stopToolCalls() {
     waitForExit(Array(running.keys), seconds: 2)
 }
 
-/// A child of this binary just launched, named by its pid and start time for `signalChild`; nil when it
-/// cannot be looked up, which `signalChild` makes up for when the signal is due.
+/// A child of this binary just launched, named by its pid and start time for `signalChild`. nil only when it
+/// has exited already: the lookup fails for no live process, and a zombie counts as exited. Then it is never
+/// signalled, and needs no signal.
 func identifyChild(_ process: Process) -> ServerIdentity? {
     let pid = process.processIdentifier
     guard let now = processStart(pid), now.parent == getpid() else { return nil }
@@ -289,13 +290,11 @@ func identifyChild(_ process: Process) -> ServerIdentity? {
 
 /// Sends `signal` to a child of this binary only while its pid still names it, checked immediately before:
 /// running by Foundation's account, still this binary's child, and with the start time read at launch. A pid
-/// freed by the child's exit and given to another process fails the check. A child that could not be looked up
-/// at launch is looked up now instead, so it is still stopped, checked as running and this binary's child
-/// only. The check and the signal are two calls, not one: a pid freed and given away between them would get it.
+/// freed by the child's exit and given to another process, another child of this binary included, fails the
+/// check. The check and the signal are two calls, not one: a pid freed and given away between them would get it.
 func signalChild(_ process: Process, _ identity: ServerIdentity?, _ signal: Int32) {
     let pid = process.processIdentifier
-    guard process.isRunning, let identity = identity ?? identifyChild(process), let now = processStart(pid),
-          now.parent == getpid(),
+    guard process.isRunning, let identity, let now = processStart(pid), now.parent == getpid(),
           identity.names(pid: pid, started: now.started) else { return }
     kill(pid, signal)
 }
