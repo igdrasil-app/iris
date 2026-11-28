@@ -153,7 +153,7 @@ let tools: [Tool] = [
     Tool(name: "calendars", description: "List calendars: id, title, writable, source.",
          command: ["calendar", "calendars"], scope: .calendars, parameters: []),
 
-    Tool(name: "events", description: "List events in a date range, earliest first; a tie by end, then title, calendar id and id. alarms: one entry per timed alarm, whole minutes before that event's start; negative is after it. availability: \"not supported\" when the event's calendar has none. organizer (or null) and attendees: who is invited, each with name, email (both can be null) and isCurrentUser; attendees add status, role and type.",
+    Tool(name: "events", description: "List events in a date range, earliest first; a tie by end, then title, calendar id and id. location, notes and url: there only when the event has one. alarms: one entry per timed alarm, whole minutes before that event's start; negative is after it. availability: \"not supported\" when the event's calendar has none. organizer (or null) and attendees: who is invited, each with name, email (both can be null) and isCurrentUser; attendees add status, role and type.",
          command: ["calendar", "events"], scope: .calendars, parameters: [
         Parameter(name: "from", kind: .string, description: "Range start: \(dateFormats). Default: start of today."),
         Parameter(name: "to", kind: .string, description: "Range end, same formats; a bare date includes that whole day. Default: 7 days after from."),
@@ -199,7 +199,7 @@ let tools: [Tool] = [
         onlyMineParameter,
     ]),
 
-    Tool(name: "delete_event", description: "Delete an event. Returns {deleted, title, start, span}." + sharedNote,
+    Tool(name: "delete_event", description: "Delete an event. Returns {deleted, title, start, span}. span future, a whole series from an occurrence on, can be refused, with nothing deleted, where that is not allowed: then it is deleted on the Mac, or one occurrence at a time." + sharedNote,
          command: ["calendar", "delete"], scope: .calendars, parameters: [eventId, occurrence, span, onlyMineParameter]),
 
     Tool(name: "note_folders",
