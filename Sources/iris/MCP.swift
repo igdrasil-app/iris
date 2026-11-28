@@ -284,17 +284,19 @@ func stopToolCalls() {
 /// signalled, and needs no signal.
 func identifyChild(_ process: Process) -> ServerIdentity? {
     let pid = process.processIdentifier
-    guard let now = processStart(pid), now.parent == getpid() else { return nil }
+    // Running before and after the lookup, so the start time read is this child's, not a pid's next owner's.
+    guard process.isRunning, let now = processStart(pid), now.parent == getpid(), process.isRunning else { return nil }
     return ServerIdentity(pid: pid, started: now.started)
 }
 
 /// Sends `signal` to a child of this binary only while its pid still names it, checked immediately before:
-/// running by Foundation's account, still this binary's child, and with the start time read at launch. A pid
-/// freed by the child's exit and given to another process, another child of this binary included, fails the
-/// check. The check and the signal are two calls, not one: a pid freed and given away between them would get it.
+/// running by Foundation's account, and with the start time read at launch, to the microsecond, as
+/// `RemoteServer` checks its server. A pid freed by the child's exit and given to another process, another
+/// child of this binary included, fails the check. The parent is not checked here: a debugger attached to a
+/// hung child becomes its parent, and the child must still be stoppable. The check and the signal are two calls, not one: a pid freed and given away between them would get it.
 func signalChild(_ process: Process, _ identity: ServerIdentity?, _ signal: Int32) {
     let pid = process.processIdentifier
-    guard process.isRunning, let identity, let now = processStart(pid), now.parent == getpid(),
+    guard process.isRunning, let identity, let now = processStart(pid),
           identity.names(pid: pid, started: now.started) else { return }
     kill(pid, signal)
 }
