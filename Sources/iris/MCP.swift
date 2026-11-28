@@ -279,9 +279,9 @@ func stopToolCalls() {
     waitForExit(Array(running.keys), seconds: 2)
 }
 
-/// A child of this binary just launched, named by its pid and start time for `signalChild`. nil only when it
-/// has exited already: the lookup fails for no live process, and a zombie counts as exited. Then it is never
-/// signalled, and needs no signal.
+/// A child of this binary just launched, named by its pid and start time for `signalChild`; nil when the
+/// lookup fails, because the child has exited already or because the system refuses the lookup here (a host
+/// that sandboxes iris can).
 func identifyChild(_ process: Process) -> ServerIdentity? {
     let pid = process.processIdentifier
     // Running before and after the lookup, so the start time read is this child's, not a pid's next owner's.
@@ -293,11 +293,18 @@ func identifyChild(_ process: Process) -> ServerIdentity? {
 /// running by Foundation's account, and with the start time read at launch, to the microsecond, as
 /// `RemoteServer` checks its server. A pid freed by the child's exit and given to another process, another
 /// child of this binary included, fails the check. The parent is not checked here: a debugger attached to a
-/// hung child becomes its parent, and the child must still be stoppable. The check and the signal are two calls, not one: a pid freed and given away between them would get it.
+/// hung child becomes its parent, and the child must still be stoppable. A child with no identity, the lookup
+/// having failed at launch, is signalled while running, as before this check existed: never left running, and
+/// never a hang. The check and the signal are two calls, not one: a pid freed and given away between them would
+/// get it.
 func signalChild(_ process: Process, _ identity: ServerIdentity?, _ signal: Int32) {
     let pid = process.processIdentifier
-    guard process.isRunning, let identity, let now = processStart(pid),
-          identity.names(pid: pid, started: now.started) else { return }
+    guard process.isRunning else { return }
+    guard let identity else {
+        kill(pid, signal)
+        return
+    }
+    guard let now = processStart(pid), identity.names(pid: pid, started: now.started) else { return }
     kill(pid, signal)
 }
 

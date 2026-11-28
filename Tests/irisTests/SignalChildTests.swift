@@ -21,7 +21,6 @@ final class SignalChildTests: XCTestCase {
 
         // Another start time, as a pid given to another process would have: no signal.
         signalChild(process, ServerIdentity(pid: identity.pid, started: identity.started - 1), SIGKILL)
-        signalChild(process, nil, SIGKILL)
         XCTAssertEqual(exited.wait(timeout: .now() + 0.5), .timedOut)
         XCTAssertTrue(process.isRunning)
 
@@ -31,8 +30,15 @@ final class SignalChildTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, SIGTERM)
     }
 
+    func testAChildWithNoIdentityIsStillStopped() throws {
+        // A lookup refused at launch leaves no identity: the child is signalled as before, never left running.
+        let (process, exited) = try sleeper()
+        signalChild(process, nil, SIGTERM)
+        XCTAssertEqual(exited.wait(timeout: .now() + 5), .success)
+    }
+
     func testALiveChildIsAlwaysNamedAtLaunch() throws {
-        // nil must mean exited: a live child left unnamed would never be stopped.
+        // Where the lookup is allowed, as here, a live child gets the full check.
         for _ in 0..<20 {
             let (process, exited) = try sleeper()
             let identity = try XCTUnwrap(identifyChild(process))
