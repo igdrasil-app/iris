@@ -160,7 +160,7 @@ final class RemoteServer {
             while stillLeftover(identity) && DispatchTime.now() < killed { usleep(10_000) }
         }
         guard let child, child.process.isRunning else { return }
-        terminate(child)
+        child.process.terminate()
         let deadline = DispatchTime.now() + timing.stopGrace
         while child.process.isRunning && DispatchTime.now() < deadline { usleep(10_000) }
         send(SIGKILL, to: child)
@@ -172,12 +172,6 @@ final class RemoteServer {
     /// Foundation's account, and with the pid and start time it had at launch, so not a pid reaped and given to
     /// another process before the check. The check and the signal are two calls, not one: a pid freed and given
     /// away between them would get it.
-    /// SIGTERM through `send` once the child is identified. Before its ready line it has no identity to check
-    /// against, and one stopped while starting must still stop, so Foundation sends it, as before.
-    private func terminate(_ child: Child) {
-        if child.identity != nil { send(SIGTERM, to: child) } else { child.process.terminate() }
-    }
-
     private func send(_ signal: Int32, to child: Child) {
         let pid = child.process.processIdentifier
         guard child.process.isRunning, let identity = child.identity, let now = lookup(pid),
@@ -369,7 +363,6 @@ final class RemoteServer {
         }
         guard let identity = child.identity else {
             child.unidentified = true
-            // Not identified, so `send` would refuse it; just checked running, it is stopped as Foundation does.
             child.process.terminate()
             // Said now, not only once it has exited: one that does not stop on SIGTERM shows it too.
             status.phase = .failed(unidentifiedServer)
@@ -382,7 +375,7 @@ final class RemoteServer {
 
     private func stop(_ child: Child) {
         child.stopping = true
-        terminate(child)
+        child.process.terminate()
         DispatchQueue.main.asyncAfter(deadline: .now() + timing.stopGrace) { [weak self] in
             MainActor.assumeIsolated { self?.send(SIGKILL, to: child) }
         }

@@ -391,8 +391,7 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
 
 /// What a started child of this binary wrote, once it exits; `exited` is signalled by its termination handler.
 /// A child still running after `seconds` gets SIGTERM, and SIGKILL 2 seconds later, each through `signalChild`;
-/// then this answers nil. One that has not exited 2 seconds after that, because it could not be named or
-/// survived SIGKILL, is left, with its pipes, rather than waited for without end.
+/// then this answers nil once it has exited.
 func collect(_ process: Process, _ identity: ServerIdentity?, _ output: Pipe, _ errors: Pipe, exited: DispatchSemaphore,
              within seconds: Int) -> (output: Data, errors: Data)? {
     // Both pipes are drained at once: either one can outgrow its buffer, and a full pipe
@@ -406,7 +405,7 @@ func collect(_ process: Process, _ identity: ServerIdentity?, _ output: Pipe, _ 
         signalChild(process, identity, SIGTERM)
         if exited.wait(timeout: .now() + .seconds(2)) == .timedOut {
             signalChild(process, identity, SIGKILL)
-            guard exited.wait(timeout: .now() + .seconds(2)) == .success else { return nil }
+            exited.wait()
         }
         // The child is the whole tree: the re-launch in becomeResponsible keeps its pid, and no
         // command starts a process of its own, so its exit closes both pipes.

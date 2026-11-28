@@ -36,17 +36,4 @@ final class SignalChildTests: XCTestCase {
         XCTAssertEqual(exited.wait(timeout: .now() + 5), .success)
     }
 
-    func testCollectLeavesAChildItCannotSignalInsteadOfWaitingForever() throws {
-        let (process, exited) = try sleeper()
-        let identity = try XCTUnwrap(identifyChild(process))
-        defer { signalChild(process, identity, SIGKILL) }
-        let output = Pipe()
-        let errors = Pipe()
-        let started = Date()
-        // Another start time, as for a pid given away: neither signal reaches it, and collect must still answer.
-        let stranger = ServerIdentity(pid: identity.pid, started: identity.started - 1)
-        XCTAssertNil(collect(process, stranger, output, errors, exited: exited, within: 1))
-        XCTAssertLessThan(Date().timeIntervalSince(started), 8)
-        XCTAssertTrue(process.isRunning)
-    }
 }
