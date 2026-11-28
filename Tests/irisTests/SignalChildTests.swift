@@ -15,14 +15,12 @@ final class SignalChildTests: XCTestCase {
 
     func testOnlyTheChildItWasLaunchedAsIsSignalled() throws {
         let (process, exited) = try sleeper()
-        defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
-        // A child just launched is always named: without that, collect would never stop it.
-        let identity = try XCTUnwrap(identify(process))
+        let identity = try XCTUnwrap(identifyChild(process))
+        defer { signalChild(process, identity, SIGKILL) }
         XCTAssertEqual(identity.pid, process.processIdentifier)
 
         // Another start time, as a pid given to another process would have: no signal.
         signalChild(process, ServerIdentity(pid: identity.pid, started: identity.started - 1), SIGKILL)
-        signalChild(process, nil, SIGKILL)
         XCTAssertEqual(exited.wait(timeout: .now() + 0.5), .timedOut)
         XCTAssertTrue(process.isRunning)
 
@@ -32,4 +30,23 @@ final class SignalChildTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, SIGTERM)
     }
 
+    func testAChildNotLookedUpAtLaunchIsLookedUpWhenTheSignalIsDue() throws {
+        let (process, exited) = try sleeper()
+        signalChild(process, nil, SIGTERM)
+        XCTAssertEqual(exited.wait(timeout: .now() + 5), .success)
+    }
+
+    func testCollectLeavesAChildItCannotSignalInsteadOfWaitingForever() throws {
+        let (process, exited) = try sleeper()
+        let identity = try XCTUnwrap(identifyChild(process))
+        defer { signalChild(process, identity, SIGKILL) }
+        let output = Pipe()
+        let errors = Pipe()
+        let started = Date()
+        // Another start time, as for a pid given away: neither signal reaches it, and collect must still answer.
+        let stranger = ServerIdentity(pid: identity.pid, started: identity.started - 1)
+        XCTAssertNil(collect(process, stranger, output, errors, exited: exited, within: 1))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 8)
+        XCTAssertTrue(process.isRunning)
+    }
 }

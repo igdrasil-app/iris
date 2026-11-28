@@ -266,8 +266,8 @@ private var toolCallsStopped = false
 /// Stops new tool calls and ends the ones running, so a server on its way out leaves none behind: each
 /// is in a process group of its own, out of reach of a signal aimed at the server's group. Each gets
 /// SIGTERM; one still running 2 seconds later gets SIGKILL, and after 2 more seconds this returns, so
-/// it takes 4 seconds at most. Each signal goes through `signalChild`, so never to a pid given to
-/// another process; a process that survives SIGKILL for 2 seconds is left.
+/// it takes 4 seconds at most. Each signal goes through `signalChild`, so not to a pid already given to
+/// another process when it looks; a process that survives SIGKILL for 2 seconds is left.
 func stopToolCalls() {
     toolProcessesLock.lock()
     toolCallsStopped = true
@@ -279,9 +279,9 @@ func stopToolCalls() {
     waitForExit(Array(running.keys), seconds: 2)
 }
 
-/// A child of this binary just launched, named by its pid and start time for `signalChild`; nil when it is
-/// already gone, and then it is never signalled.
-func identify(_ process: Process) -> ServerIdentity? {
+/// A child of this binary just launched, named by its pid and start time for `signalChild`; nil when it
+/// cannot be looked up, which `signalChild` makes up for when the signal is due.
+func identifyChild(_ process: Process) -> ServerIdentity? {
     let pid = process.processIdentifier
     guard let now = processStart(pid), now.parent == getpid() else { return nil }
     return ServerIdentity(pid: pid, started: now.started)
@@ -289,11 +289,13 @@ func identify(_ process: Process) -> ServerIdentity? {
 
 /// Sends `signal` to a child of this binary only while its pid still names it, checked immediately before:
 /// running by Foundation's account, still this binary's child, and with the start time read at launch. A pid
-/// freed by the child's exit and given to another process fails the check. The check and the signal are two
-/// calls, not one: a pid freed and given away between them would get it.
+/// freed by the child's exit and given to another process fails the check. A child that could not be looked up
+/// at launch is looked up now instead, so it is still stopped, checked as running and this binary's child
+/// only. The check and the signal are two calls, not one: a pid freed and given away between them would get it.
 func signalChild(_ process: Process, _ identity: ServerIdentity?, _ signal: Int32) {
     let pid = process.processIdentifier
-    guard process.isRunning, let identity, let now = processStart(pid), now.parent == getpid(),
+    guard process.isRunning, let identity = identity ?? identifyChild(process), let now = processStart(pid),
+          now.parent == getpid(),
           identity.names(pid: pid, started: now.started) else { return }
     kill(pid, signal)
 }
@@ -358,7 +360,7 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
         }
         throw error
     }
-    let identity = identify(process)
+    let identity = identifyChild(process)
     toolProcesses[process] = identity
     toolProcessesLock.unlock()
     // Every way out below waits for the exit first, so a process leaves the set only once it is gone.
@@ -389,7 +391,8 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
 
 /// What a started child of this binary wrote, once it exits; `exited` is signalled by its termination handler.
 /// A child still running after `seconds` gets SIGTERM, and SIGKILL 2 seconds later, each through `signalChild`;
-/// then this answers nil.
+/// then this answers nil. One that has not exited 2 seconds after that, because it could not be named or
+/// survived SIGKILL, is left, with its pipes, rather than waited for without end.
 func collect(_ process: Process, _ identity: ServerIdentity?, _ output: Pipe, _ errors: Pipe, exited: DispatchSemaphore,
              within seconds: Int) -> (output: Data, errors: Data)? {
     // Both pipes are drained at once: either one can outgrow its buffer, and a full pipe
@@ -403,7 +406,7 @@ func collect(_ process: Process, _ identity: ServerIdentity?, _ output: Pipe, _ 
         signalChild(process, identity, SIGTERM)
         if exited.wait(timeout: .now() + .seconds(2)) == .timedOut {
             signalChild(process, identity, SIGKILL)
-            exited.wait()
+            guard exited.wait(timeout: .now() + .seconds(2)) == .success else { return nil }
         }
         // The child is the whole tree: the re-launch in becomeResponsible keeps its pid, and no
         // command starts a process of its own, so its exit closes both pipes.
