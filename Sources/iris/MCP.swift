@@ -279,24 +279,19 @@ func stopToolCalls() {
     waitForExit(Array(running.keys), seconds: 2)
 }
 
-/// A child of this binary just launched, named by its pid and start time for `signalChild`; nil when the
-/// lookup fails, because the child has exited already or because the system refuses the lookup here (a host
-/// that sandboxes iris can).
+/// A child of this binary just launched, named by its pid and start time for `signalChild`; nil when the lookup
+/// fails (the child has exited, the system refuses it, as a host that sandboxes iris can) or names another parent.
 func identifyChild(_ process: Process) -> ServerIdentity? {
     let pid = process.processIdentifier
-    // Running before and after the lookup, so the start time read is this child's, not a pid's next owner's.
+    // Running by Foundation's account before and after: narrows, does not close, the chance of reading a reused pid.
     guard process.isRunning, let now = processStart(pid), now.parent == getpid(), process.isRunning else { return nil }
     return ServerIdentity(pid: pid, started: now.started)
 }
 
-/// Sends `signal` to a child of this binary only while its pid still names it, checked immediately before:
-/// running by Foundation's account, and with the start time read at launch, to the microsecond, as
-/// `RemoteServer` checks its server. A pid freed by the child's exit and given to another process, another
-/// child of this binary included, fails the check. The parent is not checked here: a debugger attached to a
-/// hung child becomes its parent, and the child must still be stoppable. A child with no identity, the lookup
-/// having failed at launch, is signalled while running, as before this check existed: never left running, and
-/// never a hang. The check and the signal are two calls, not one: a pid freed and given away between them would
-/// get it.
+/// Sends `signal` to a running child only while its pid has the start time read at launch, so not to a pid
+/// already given to another process. No parent check: a debugger attached to a hung child becomes its parent.
+/// Without an identity the child is signalled as long as it runs, so it is never left running and never waited
+/// for without end. The check and the signal are two calls: a pid freed and given away between them would get it.
 func signalChild(_ process: Process, _ identity: ServerIdentity?, _ signal: Int32) {
     let pid = process.processIdentifier
     guard process.isRunning else { return }

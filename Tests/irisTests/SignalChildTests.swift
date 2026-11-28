@@ -33,6 +33,7 @@ final class SignalChildTests: XCTestCase {
     func testAChildWithNoIdentityIsStillStopped() throws {
         // A lookup refused at launch leaves no identity: the child is signalled as before, never left running.
         let (process, exited) = try sleeper()
+        defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }  // test cleanup only
         signalChild(process, nil, SIGTERM)
         XCTAssertEqual(exited.wait(timeout: .now() + 5), .success)
     }
@@ -41,6 +42,7 @@ final class SignalChildTests: XCTestCase {
         // Where the lookup is allowed, as here, a live child gets the full check.
         for _ in 0..<20 {
             let (process, exited) = try sleeper()
+            defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }  // test cleanup only
             let identity = try XCTUnwrap(identifyChild(process))
             signalChild(process, identity, SIGKILL)
             XCTAssertEqual(exited.wait(timeout: .now() + 5), .success)
