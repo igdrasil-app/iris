@@ -180,7 +180,7 @@ let tools: [Tool] = [
         Parameter(name: "count", kind: .integer, description: "With repeat: stop after this many occurrences. Not with until. Default: no limit."),
     ]),
 
-    Tool(name: "update_event", description: "Change an event. Only the fields you name change. Returns the updated event." + sharedNote,
+    Tool(name: "update_event", description: "Change an event. Only the fields you name change. Returns the updated event. span future on a repeating event can be refused, with nothing changed, where that is not allowed: then change one occurrence at a time, or the series on the Mac." + sharedNote,
          command: ["calendar", "update"], scope: .calendars, parameters: [
         eventId,
         Parameter(name: "title", kind: .string, description: "New title."),
@@ -199,7 +199,7 @@ let tools: [Tool] = [
         onlyMineParameter,
     ]),
 
-    Tool(name: "delete_event", description: "Delete an event. Returns {deleted, title, start, span}. span future, a whole series from an occurrence on, can be refused, with nothing deleted, where that is not allowed: then it is deleted on the Mac, or one occurrence at a time." + sharedNote,
+    Tool(name: "delete_event", description: "Delete an event. Returns {deleted, title, start, span}. span future, a whole series from an occurrence on, can be refused, with nothing deleted, where that is not allowed: then delete it on the Mac, or one occurrence at a time." + sharedNote,
          command: ["calendar", "delete"], scope: .calendars, parameters: [eventId, occurrence, span, onlyMineParameter]),
 
     Tool(name: "note_folders",

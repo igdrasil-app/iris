@@ -38,7 +38,7 @@ struct Events: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "List events in a date range, earliest first; a tie by end, then title, calendar id and id.",
         discussion: """
-            location, notes and url: there only when the event has one; url as --url takes it, with its scheme.
+            location, notes and url: there only when the event has one, as kept in the event; a url set elsewhere can lack a scheme.
             recurring: the event repeats, so changing or deleting it needs --occurrence or --span future. \
             detached: one occurrence of a repeating event that was changed on its own; it has its own id and \
             recurring is false. By that id, the default --span this changes or deletes only this occurrence; \
