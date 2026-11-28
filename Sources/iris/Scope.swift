@@ -627,8 +627,9 @@ func runIris(_ arguments: [String]) throws -> Data {
     let exited = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in exited.signal() }
     try process.run()
+    let identity = identifyChild(process)
     let command = "iris \(arguments.joined(separator: " "))"
-    guard let finished = collect(process, output, errors, exited: exited, within: scopeDeadline) else {
+    guard let finished = collect(process, identity, output, errors, exited: exited, within: scopeDeadline) else {
         let app = switch arguments.first {
         case "calendar": "Calendar"
         case "reminders": "Reminders"
