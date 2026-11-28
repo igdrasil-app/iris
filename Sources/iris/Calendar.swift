@@ -38,6 +38,7 @@ struct Events: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "List events in a date range, earliest first; a tie by end, then title, calendar id and id.",
         discussion: """
+            location, notes and url: there only when the event has one, as kept in the event; a url set elsewhere can lack a scheme.
             recurring: the event repeats, so changing or deleting it needs --occurrence or --span future. \
             detached: one occurrence of a repeating event that was changed on its own; it has its own id and \
             recurring is false. By that id, the default --span this changes or deletes only this occurrence; \
@@ -188,6 +189,7 @@ struct EventInfo: Encodable {
     let calendarId: String
     let location: String?
     let notes: String?
+    let url: String?
     let recurring: Bool
     let detached: Bool
     let availability: String
@@ -205,6 +207,7 @@ struct EventInfo: Encodable {
         calendarId = event.calendar.calendarIdentifier
         location = event.location.flatMap { $0.isEmpty ? nil : $0 }
         notes = event.notes.flatMap { $0.isEmpty ? nil : $0 }
+        url = event.url.map(\.absoluteString).flatMap { $0.isEmpty ? nil : $0 }
         recurring = event.hasRecurrenceRules
         detached = event.isDetached
         availability = describe(event.availability)
@@ -214,11 +217,11 @@ struct EventInfo: Encodable {
     }
 
     enum CodingKeys: CodingKey {
-        case id, title, start, end, allDay, calendar, calendarId, location, notes, recurring, detached
+        case id, title, start, end, allDay, calendar, calendarId, location, notes, url, recurring, detached
         case availability, alarms, organizer, attendees
     }
 
-    // Written out so an event without an organizer carries "organizer": null; location and notes
+    // Written out so an event without an organizer carries "organizer": null; location, notes and url
     // are still left out when empty.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
@@ -231,6 +234,7 @@ struct EventInfo: Encodable {
         try container.encode(calendarId, forKey: .calendarId)
         try container.encodeIfPresent(location, forKey: .location)
         try container.encodeIfPresent(notes, forKey: .notes)
+        try container.encodeIfPresent(url, forKey: .url)
         try container.encode(recurring, forKey: .recurring)
         try container.encode(detached, forKey: .detached)
         try container.encode(availability, forKey: .availability)
