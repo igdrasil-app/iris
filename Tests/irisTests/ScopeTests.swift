@@ -133,7 +133,7 @@ final class ScopeTests: XCTestCase {
                         let hasLists = lists != []
                         let expected = reads + (writes ? httpWriteToolNames : []) + (hasLists ? ["reminder_lists", "reminders"] : [])
                             + (hasLists && reminderWrites ? httpReminderWriteToolNames : []) + (contacts ? ["contacts", "show_contact"] : [])
-                            + (writes || reminderWrites ? ["write_budget"] : [])
+                            + (writes || (hasLists && reminderWrites) ? ["write_budget"] : [])
                         XCTAssertEqual(Set(names), Set(expected), "\(String(describing: lists)) \(writes) \(reminderWrites) \(contacts)")
                         XCTAssertEqual(names.count, expected.count)
                     }

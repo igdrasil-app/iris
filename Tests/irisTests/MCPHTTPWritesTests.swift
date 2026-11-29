@@ -85,7 +85,8 @@ final class MCPHTTPWritesTests: XCTestCase {
         }
         let limited = try guarding.call(try tool("add_event"), [:], never, marks: &marks)
         XCTAssertTrue(recordedText(limited).text.contains("limit of \(writesPerHour)"))
-        XCTAssertNotNil(recordedText(limited).text.range(of: #"about 60 minutes, at \d\d:\d\d\."#, options: .regularExpression))
+        XCTAssertNotNil(recordedText(limited).text.range(of: #"about 60 minutes, at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)\."#,
+                                                         options: .regularExpression))
         XCTAssertTrue(recordedText(limited).text.contains("\"writesLeft\":0"))
         XCTAssertEqual(marks, ["span-refused", "write-limit"])
     }
@@ -155,15 +156,18 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(kept as? NSDictionary, odd as NSDictionary)
     }
 
-    func testMinutesUntilNextWrite() {
+    func testUntilNextWrite() {
         let full = Array(repeating: 1000.0, count: 20)
-        XCTAssertNil(minutesUntilNextWrite(Array(full.dropFirst()), now: 1000))
-        XCTAssertEqual(minutesUntilNextWrite(full, now: 1000), 60)
-        XCTAssertEqual(minutesUntilNextWrite(full, now: 1000 + 3540), 1)      // exactly a minute left
-        XCTAssertEqual(minutesUntilNextWrite(full, now: 1000 + 3599.9), 1)    // never zero
-        XCTAssertNil(minutesUntilNextWrite(full, now: 1000 + 3600))
+        XCTAssertNil(secondsUntilNextWrite(Array(full.dropFirst()), now: 1000))
+        XCTAssertEqual(secondsUntilNextWrite(full, now: 1000), 3600)
+        XCTAssertEqual(secondsUntilNextWrite(full, now: 1000 + 3540), 60)
+        XCTAssertNil(secondsUntilNextWrite(full, now: 1000 + 3600))
         // The write that has to age out is the 20th newest, not the oldest.
-        XCTAssertEqual(minutesUntilNextWrite([0] + full, now: 1000), 60)
+        XCTAssertEqual(secondsUntilNextWrite([0] + full.map { $0 + 10 }, now: 1010), 3600)
+        XCTAssertEqual(wholeMinutes(3600), 60)
+        XCTAssertEqual(wholeMinutes(60), 1)                                   // exactly a minute left
+        XCTAssertEqual(wholeMinutes(60.1), 2)
+        XCTAssertEqual(wholeMinutes(0.1), 1)                                  // never zero
     }
 
     func testWriteBudget() throws {
@@ -178,6 +182,10 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(writeBudget(full, now: 1100, wallNow: wall),
                        WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(1024 + 3600 - 1100)))
         XCTAssertEqual(writeBudget(full, now: 1024 + 3600, wallNow: wall).resetAt, nil)
+        // Never early: a reset at .1 or .9 of a second is the next whole second, a whole second stays.
+        XCTAssertEqual(writeBudget([900.1], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3501))
+        XCTAssertEqual(writeBudget([900.9], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3501))
+        XCTAssertEqual(writeBudget([900], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3500))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(writeBudget([], now: 0, wallNow: wall).json.utf8))
             as? [String: Any])
         XCTAssertEqual(json["writesLeft"] as? Int, 20)
@@ -205,11 +213,42 @@ final class MCPHTTPWritesTests: XCTestCase {
                                         marks: &marks)
         XCTAssertEqual(try budget(refused)["writesLeft"] as? Int, writesPerHour - 1)
         let read = try guarding.call(writeBudgetTool, [:], { XCTFail("a command ran"); return ToolCall(result: [:]) }, marks: &marks)
-        XCTAssertEqual((read["content"] as? [[String: Any]])?.count, 1)
+        let readParts = try XCTUnwrap(read["content"] as? [[String: Any]])
+        XCTAssertEqual(readParts.count, 1)
         XCTAssertNil(read["isError"])
+        let told = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((readParts[0]["text"] as? String ?? "").utf8))
+            as? [String: Any])
+        XCTAssertEqual(told["writesLeft"] as? Int, writesPerHour - 1)
+        XCTAssertEqual(told["writesPerHour"] as? Int, writesPerHour)
+        XCTAssertEqual(told["writesResetAt"] as? String, try budget(added)["writesResetAt"] as? String)
         XCTAssertEqual(try counted(folder), 1)
-        XCTAssertEqual(guarding.budget().left, writesPerHour - 1)
         XCTAssertEqual(try guarding.call(writeBudgetTool, ["x": 1], { ToolCall(result: [:]) }, marks: &marks)["isError"] as? Bool, true)
+
+        // A call that throws once counted carries the budget in the error, and stays counted.
+        XCTAssertThrowsError(try guarding.call(try tool("add_event"), [:], { throw RPCError(code: -32603, message: "the server is stopping") },
+                                               marks: &marks)) { error in
+            let failure = error as? RPCError
+            XCTAssertEqual(failure?.message, "the server is stopping")
+            XCTAssertEqual(failure?.budget?.left, writesPerHour - 2)
+        }
+        XCTAssertThrowsError(try guarding.call(try tool("add_reminder"), [:], { throw CocoaError(.fileNoSuchFile) },
+                                               marks: &marks)) { error in
+            XCTAssertEqual((error as? RPCError)?.code, -32603)
+            XCTAssertEqual((error as? RPCError)?.budget?.left, writesPerHour - 3)
+        }
+        XCTAssertEqual(try counted(folder), 3)
+    }
+
+    func testNoBudgetBeforeSeed() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("iris-test-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let guarding = try WriteGuard(stateDir: folder.path)
+        var marks: [String] = []
+        let early = try guarding.call(writeBudgetTool, [:], { ToolCall(result: [:]) }, marks: &marks)
+        XCTAssertEqual(early["isError"] as? Bool, true)
+        XCTAssertTrue(recordedText(early).text.contains("the server is starting"))
+        guarding.seed()
+        XCTAssertEqual(guarding.budget(), WriteBudget(left: writesPerHour, perHour: writesPerHour, resetAt: nil))
     }
 
     func testRecordedText() {

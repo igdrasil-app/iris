@@ -68,13 +68,14 @@ func secondsUntilNextWrite(_ times: [Double], now: Double, window: Double = writ
     return recent[recent.count - limit] + window - now
 }
 
-/// Whole minutes until one more write call may be made, never 0; nil when one may be made now.
-func minutesUntilNextWrite(_ times: [Double], now: Double, window: Double = writeWindow, limit: Int = writesPerHour) -> Int? {
-    secondsUntilNextWrite(times, now: now, window: window, limit: limit).map(wholeMinutes)
+/// Whole minutes in `seconds`, rounded up, never 0.
+func wholeMinutes(_ seconds: Double) -> Int {
+    max(1, Int((seconds / 60).rounded(.up)))
 }
 
-private func wholeMinutes(_ seconds: Double) -> Int {
-    max(1, Int((seconds / 60).rounded(.up)))
+/// The first whole second at or after `date`: `iso` drops fractions, and a deadline must never print early.
+func wholeSecondUp(_ date: Date) -> Date {
+    Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.up))
 }
 
 /// What a caller is told of the hourly limit: the write calls it allows now, and when all are free again,
@@ -84,32 +85,25 @@ struct WriteBudget: Equatable {
     let perHour: Int
     let resetAt: Date?
 
-    /// Compact JSON: writesLeft, writesPerHour and writesResetAt, a time in this Mac's zone or null.
+    /// writesLeft, writesPerHour and writesResetAt, a time in this Mac's zone or null.
+    var object: [String: Any] {
+        ["writesLeft": left, "writesPerHour": perHour, "writesResetAt": resetAt.map { iso($0) as Any } ?? NSNull()]
+    }
+
+    /// `object` as compact JSON.
     var json: String {
-        let object: [String: Any] = ["writesLeft": left, "writesPerHour": perHour,
-                                     "writesResetAt": resetAt.map { iso($0) as Any } ?? NSNull()]
         let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
         return data.map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
 }
 
 /// The budget the counted writes `times`, on the monotonic clock read as `now`, leave. A monotonic moment
-/// becomes wall time as `wallNow` plus its distance from `now`.
+/// becomes wall time as `wallNow` plus its distance from `now`, rounded up to a whole second.
 func writeBudget(_ times: [Double], now: Double, wallNow: Date, window: Double = writeWindow,
                  limit: Int = writesPerHour) -> WriteBudget {
     let recent = times.filter { $0 > now - window }
     return WriteBudget(left: max(0, limit - recent.count), perHour: limit,
-                       resetAt: recent.max().map { wallNow.addingTimeInterval($0 + window - now) })
-}
-
-/// HH:MM in this Mac's zone, rounded up to the minute, so a call made in that minute is not too early.
-func clockTime(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.timeZone = .current
-    formatter.dateFormat = "HH:mm"
-    let minute = (date.timeIntervalSinceReferenceDate / 60).rounded(.up) * 60
-    return formatter.string(from: Date(timeIntervalSinceReferenceDate: minute))
+                       resetAt: recent.max().map { wholeSecondUp(wallNow.addingTimeInterval($0 + window - now)) })
 }
 
 /// What the record keeps of a write's result: whether it is an error, and its text. A result not shaped as
@@ -153,9 +147,9 @@ final class WriteGuard {
     private let timesPath: String
     private let recordPath: String
     /// The counted writes, oldest first, on `monotonicNow`. Changed holding `turn` and `count`; read holding
-    /// either, since write_budget reads it without `turn`. A full hour until `seed`, so a write_budget that
-    /// arrives before it never says more is left than there is.
-    private var times = Array(repeating: monotonicNow(), count: writesPerHour)
+    /// either, since write_budget reads it without `turn`.
+    private var times: [Double] = []
+    private var seeded = false               // under `count`: until then there is no budget to tell
     private let count = NSLock()
     /// What the writes change, as the refusals name it: "calendar", "reminder" or "calendar or reminder".
     let noun: String
@@ -190,31 +184,45 @@ final class WriteGuard {
         let now = monotonicNow()
         let saved = savedTimes().map { savedWriteTimes($0, boot: bootSession, now: now) }
             ?? Array(repeating: now, count: writesPerHour)
-        count.withLock { times = saved }
+        count.withLock {
+            times = saved
+            seeded = true
+        }
         try? saveTimes()                     // if it fails, the next write tries again and is refused
     }
 
-    /// A tool call through the guards when it is a write, its result followed by one more text part, the
-    /// budget left; write_budget answered here; any other run as it is. A write is called holding `turn`;
-    /// `marks` collects the request log's markers.
+    /// A tool call through the guards when it is a write: its result followed by one more text part, the
+    /// budget left, or the error it throws carrying the budget; write_budget answered here; any other run as
+    /// it is. A write is called holding `turn`; `marks` collects the request log's markers.
     func call(_ tool: Tool, _ arguments: [String: Any], _ run: () throws -> ToolCall,
               marks: inout [String]) throws -> [String: Any] {
         if tool.name == writeBudgetTool.name {
             guard arguments.isEmpty else { return toolResult("write_budget takes no parameters", isError: true) }
-            return toolResult(budget().json)
+            guard let budget = budget() else {
+                return toolResult("the server is starting; ask again in a moment", isError: true)
+            }
+            return toolResult(budget.json)
         }
         guard isHTTPWrite(tool.name) else { return try run().result }
-        var result = try write(tool, arguments, run, marks: &marks)
+        var result: [String: Any]
+        do {
+            result = try write(tool, arguments, run, marks: &marks)
+        } catch {
+            // Thrown once the call was counted: the server stopping, or the command failing to start.
+            var failure = error as? RPCError ?? RPCError(code: -32603, message: "\(error)")
+            failure.budget = budget()
+            throw failure
+        }
         // After the record, which keeps the result as the command gave it.
-        if let content = result["content"] as? [Any] {
-            result["content"] = content + [["type": "text", "text": budget().json]]
+        if let content = result["content"] as? [Any], let budget = budget() {
+            result["content"] = content + [["type": "text", "text": budget.json]]
         }
         return result
     }
 
-    /// The write calls allowed now, and when all are free again.
-    func budget() -> WriteBudget {
-        count.withLock { writeBudget(times, now: monotonicNow(), wallNow: Date()) }
+    /// The write calls allowed now, and when all are free again; nil until `seed`.
+    func budget() -> WriteBudget? {
+        count.withLock { seeded ? writeBudget(times, now: monotonicNow(), wallNow: Date()) : nil }
     }
 
     private func write(_ tool: Tool, _ arguments: [String: Any], _ run: () throws -> ToolCall,
@@ -229,10 +237,11 @@ final class WriteGuard {
         count.withLock { times.removeAll { $0 <= now - writeWindow } }
         if let wait = secondsUntilNextWrite(times, now: now) {
             let minutes = wholeMinutes(wait)
+            let at = iso(wholeSecondUp(Date().addingTimeInterval(wait)))
             marks.append("write-limit")
             return toolResult("The limit of \(writesPerHour) \(noun) write calls an hour through this endpoint is "
                 + "reached, so nothing was changed. The next write call is possible in about \(minutes) "
-                + "minute\(minutes == 1 ? "" : "s"), at \(clockTime(Date().addingTimeInterval(wait))).", isError: true)
+                + "minute\(minutes == 1 ? "" : "s"), at \(at).", isError: true)
         }
         // Counted and saved before the command runs, so a crash cannot forget it. A call the command refuses
         // counts too: a model looping on bad arguments meets the limit as well.
