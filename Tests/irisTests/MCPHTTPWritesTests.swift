@@ -123,6 +123,8 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(marks, ["times-failed"])
         // Nothing left behind: the temporary file is removed when the save fails.
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["http-write-times"])
+        XCTAssertEqual(guarding.budget()?.left, writesPerHour, "never counted, not even for a moment")
+        XCTAssertTrue(recordedText(result).text.contains("\"writesLeft\":\(writesPerHour)"))
         // Not counted: once the file can be saved again, the next write is the first one.
         try FileManager.default.removeItem(at: times)
         var ran = false
@@ -224,19 +226,47 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(try counted(folder), 1)
         XCTAssertEqual(try guarding.call(writeBudgetTool, ["x": 1], { ToolCall(result: [:]) }, marks: &marks)["isError"] as? Bool, true)
 
-        // A call that throws once counted carries the budget in the error, and stays counted.
-        XCTAssertThrowsError(try guarding.call(try tool("add_event"), [:], { throw RPCError(code: -32603, message: "the server is stopping") },
-                                               marks: &marks)) { error in
-            let failure = error as? RPCError
-            XCTAssertEqual(failure?.message, "the server is stopping")
-            XCTAssertEqual(failure?.budget?.left, writesPerHour - 2)
+        XCTAssertEqual(try counted(folder), 1)
+    }
+
+    // Every JSON-RPC error answering a write call gets the budget as its data, as the HTTP server sends it.
+    func testWriteErrorsCarryTheBudget() throws {
+        let (guarding, folder) = try guarded()
+        let offering = [try tool("add_event")]
+        func asked(_ arguments: String, _ run: @escaping () throws -> ToolCall) -> [String: Any] {
+            var marks: [String] = []
+            let line = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_event","arguments":"# + arguments + "}}"
+            let response = respond(to: line, offering: offering, guarded: { tool, arguments, _ in
+                try guarding.call(tool, arguments, run, marks: &marks)
+            })
+            return withBudget(response ?? [:], guarding.budget())
         }
-        XCTAssertThrowsError(try guarding.call(try tool("add_reminder"), [:], { throw CocoaError(.fileNoSuchFile) },
-                                               marks: &marks)) { error in
-            XCTAssertEqual((error as? RPCError)?.code, -32603)
-            XCTAssertEqual((error as? RPCError)?.budget?.left, writesPerHour - 3)
+        func data(_ response: [String: Any]) -> [String: Any]? {
+            (response["error"] as? [String: Any])?["data"] as? [String: Any]
         }
-        XCTAssertEqual(try counted(folder), 3)
+        // Arguments that are not an object: refused before the guard, not counted.
+        let invalid = asked("1", { XCTFail("the command ran"); return ToolCall(result: [:]) })
+        XCTAssertEqual((invalid["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(data(invalid)?["writesLeft"] as? Int, writesPerHour)
+        XCTAssertTrue(data(invalid)?["writesResetAt"] is NSNull)
+        // Thrown once counted (the server stopping): stays counted, and the budget says so.
+        let stopping = asked("{}", { throw RPCError(code: -32603, message: "the server is stopping") })
+        XCTAssertEqual((stopping["error"] as? [String: Any])?["message"] as? String, "the server is stopping")
+        XCTAssertEqual(data(stopping)?["writesLeft"] as? Int, writesPerHour - 1)
+        XCTAssertEqual(try counted(folder), 1)
+        // Data already there is kept; a result, or no budget yet, is left as it is.
+        let kept: [String: Any] = ["error": ["code": 1, "message": "m", "data": "x"]]
+        XCTAssertEqual(withBudget(kept, guarding.budget()) as NSDictionary, kept as NSDictionary)
+        let result: [String: Any] = ["result": ["content": []]]
+        XCTAssertEqual(withBudget(result, guarding.budget()) as NSDictionary, result as NSDictionary)
+        XCTAssertNil(data(withBudget(["error": ["code": 1, "message": "m"]], nil)))
+    }
+
+    func testToolWithoutCommandIsRefused() throws {
+        let line = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_budget","arguments":{}}}"#
+        let error = try XCTUnwrap(respond(to: line, offering: [writeBudgetTool])?["error"] as? [String: Any])
+        XCTAssertEqual(error["code"] as? Int, -32603)
+        XCTAssertEqual(error["message"] as? String, "write_budget is not a command")
     }
 
     func testNoBudgetBeforeSeed() throws {

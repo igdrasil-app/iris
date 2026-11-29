@@ -57,10 +57,10 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
             + "on the Mac, or complete its occurrences one at a time. A series that has ended, its last occurrence "
             + "completed, has nothing left to lose and can be deleted."
     }
-    note += " Every write call's tool result ends with one more text part, JSON with writesLeft (the write calls "
-        + "this endpoint allows now), writesPerHour and writesResetAt (when all are free again, null when none is "
-        + "used); a write call that ends in a JSON-RPC error instead, busy included, carries the same as the error's "
-        + "data. write_budget gives the same without using one. Check it before a bulk change, and leave room to undo it."
+    note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
+        + "after a tool result or as the error's data: JSON with writesLeft (the write calls this endpoint allows "
+        + "now), writesPerHour and writesResetAt (when all are free again, null when none is used). write_budget "
+        + "gives the same without using one. Check it before a bulk change, and leave room to undo it."
     let readOnly = if !scope.writes {
         "Calendar events and notes are"
     } else if !scope.reminderWrites && offering.contains(where: { $0.scope == .lists }) {
@@ -355,24 +355,26 @@ private final class HTTPServer {
         // A notification or a client's response: accepted, and there is nothing to do.
         guard message["method"] != nil, let id = message["id"] else { return Reply(status: 202) }
 
+        // respond reads the same text the same way, so this is the tool it will call.
+        let name = params["name"] as? String
+        let writeCall = method == "tools/call" && writes != nil && offering.contains { $0.name == name }
+            && name.map(isHTTPWrite) == true
         let modern = (params["_meta"] as? [String: Any])?[versionKey] != nil
         if let problem = headerProblem(head, method, params, modern: modern) {
-            return failure(400, id: id, modern ? -32020 : -32600, problem)
+            return failure(400, id: id, modern ? -32020 : -32600, problem, budget: writeCall ? writes?.budget() : nil)
         }
         // A request made with the token, as it arrives; the name the client gives is for the menu only, never the log.
         if reportsActivity, let method {
             writeError(activityLine(ActivityReport(time: Date(), name: clientLabel(method: method, params: params))))
         }
-        // respond reads the same text the same way, so this is the tool it will call.
-        guard method == "tools/call", let writes, let name = params["name"] as? String,
-              offering.contains(where: { $0.name == name }), isHTTPWrite(name) else {
+        guard writeCall, let writes else {
             return reply(to: text, method, id: id, modern: modern, &entry)
         }
         // One write at a time, waited for before a tool-call slot.
         guard writes.turn.wait(timeout: .now() + .seconds(slotWait)) == .success else {
             entry.marks.append("write-busy")
             return failure(503, id: id, -32603, "busy: another \(writes.noun) change is still running, and this one "
-                + "was not made; try again shortly", data: writes.budget()?.object)
+                + "was not made; try again shortly", budget: writes.budget())
         }
         // Counted out in serve once the reply is sent; a stopping server waits for that.
         writes.replies.enter()
@@ -381,13 +383,13 @@ private final class HTTPServer {
         return written
     }
 
-    /// `write`: a call to a write tool, holding the write turn; refused for want of a slot, it gets the budget.
+    /// `write`: a call to a write tool, holding the write turn; any JSON-RPC error answering it gets the budget.
     private func reply(to text: String, _ method: String?, id: Any, modern: Bool, _ entry: inout LogEntry,
                        write: Bool = false) -> Reply {
         // A slot is held until the reply is written, so clients that read slowly cannot pile up replies.
         let holdsSlot = method == "tools/call"
         if holdsSlot && slots.wait(timeout: .now() + .seconds(slotWait)) == .timedOut {
-            return failure(503, id: id, -32603, "busy; try again shortly", data: write ? writes?.budget()?.object : nil)
+            return failure(503, id: id, -32603, "busy; try again shortly", budget: write ? writes?.budget() : nil)
         }
         var marks: [String] = []
         var guarded: ToolCallGuard?
@@ -397,6 +399,7 @@ private final class HTTPServer {
         let answered = respond(to: text, offering: offering, guarded: guarded)
         entry.marks += marks
         guard var response = answered else { return Reply(status: 202, holdsSlot: holdsSlot) }
+        if write { response = withBudget(response, writes?.budget()) }
 
         if let method, ["initialize", "server/discover", "tools/list"].contains(method),
            var result = response["result"] as? [String: Any] {
@@ -412,10 +415,9 @@ private final class HTTPServer {
         return json(status, response, holdsSlot: holdsSlot)
     }
 
-    private func failure(_ status: Int, id: Any, _ code: Int, _ message: String, data: [String: Any]? = nil) -> Reply {
-        var error: [String: Any] = ["code": code, "message": message]
-        if let data { error["data"] = data }
-        return json(status, ["jsonrpc": "2.0", "id": id, "error": error])
+    /// `budget`: given for a write call, sent as the error's data.
+    private func failure(_ status: Int, id: Any, _ code: Int, _ message: String, budget: WriteBudget? = nil) -> Reply {
+        json(status, withBudget(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]], budget))
     }
 
     private func json(_ status: Int, _ object: [String: Any], holdsSlot: Bool = false) -> Reply {

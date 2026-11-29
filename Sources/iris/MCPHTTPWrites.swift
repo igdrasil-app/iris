@@ -106,6 +106,16 @@ func writeBudget(_ times: [Double], now: Double, wallNow: Date, window: Double =
                        resetAt: recent.max().map { wholeSecondUp(wallNow.addingTimeInterval($0 + window - now)) })
 }
 
+/// A JSON-RPC response to a write call with the budget as its error's data, when it is an error without data
+/// and there is a budget to tell; anything else as it is. A tool result carries it as a text part instead.
+func withBudget(_ response: [String: Any], _ budget: WriteBudget?) -> [String: Any] {
+    guard var error = response["error"] as? [String: Any], error["data"] == nil, let budget else { return response }
+    error["data"] = budget.object
+    var response = response
+    response["error"] = error
+    return response
+}
+
 /// What the record keeps of a write's result: whether it is an error, and its text. A result not shaped as
 /// a tool result is kept whole and marked an error.
 func recordedText(_ result: [String: Any]) -> (error: Bool, text: String) {
@@ -188,12 +198,12 @@ final class WriteGuard {
             times = saved
             seeded = true
         }
-        try? saveTimes()                     // if it fails, the next write tries again and is refused
+        try? saveTimes(saved)                // if it fails, the next write tries again and is refused
     }
 
-    /// A tool call through the guards when it is a write: its result followed by one more text part, the
-    /// budget left, or the error it throws carrying the budget; write_budget answered here; any other run as
-    /// it is. A write is called holding `turn`; `marks` collects the request log's markers.
+    /// A tool call through the guards when it is a write, its result followed by one more text part, the
+    /// budget left (a JSON-RPC error gets it as data from the server); write_budget answered here; any other
+    /// run as it is. A write is called holding `turn`; `marks` collects the request log's markers.
     func call(_ tool: Tool, _ arguments: [String: Any], _ run: () throws -> ToolCall,
               marks: inout [String]) throws -> [String: Any] {
         if tool.name == writeBudgetTool.name {
@@ -204,15 +214,7 @@ final class WriteGuard {
             return toolResult(budget.json)
         }
         guard isHTTPWrite(tool.name) else { return try run().result }
-        var result: [String: Any]
-        do {
-            result = try write(tool, arguments, run, marks: &marks)
-        } catch {
-            // Thrown once the call was counted: the server stopping, or the command failing to start.
-            var failure = error as? RPCError ?? RPCError(code: -32603, message: "\(error)")
-            failure.budget = budget()
-            throw failure
-        }
+        var result = try write(tool, arguments, run, marks: &marks)
         // After the record, which keeps the result as the command gave it.
         if let content = result["content"] as? [Any], let budget = budget() {
             result["content"] = content + [["type": "text", "text": budget.json]]
@@ -245,11 +247,11 @@ final class WriteGuard {
         }
         // Counted and saved before the command runs, so a crash cannot forget it. A call the command refuses
         // counts too: a model looping on bad arguments meets the limit as well.
-        count.withLock { times.append(now) }
+        // Counted in `times` only once saved, so write_budget never tells a count that is then taken back.
         do {
-            try saveTimes()
+            try saveTimes(times + [now])
+            count.withLock { times.append(now) }
         } catch {
-            count.withLock { _ = times.removeLast() }
             marks.append("times-failed")
             return toolResult("This \(noun) write call could not be counted toward the hourly limit (the server "
                 + "could not save its count of recent writes), so it was not made and nothing was changed. "
@@ -283,8 +285,8 @@ final class WriteGuard {
     }
 
     /// Replaces the times file with this boot session, then the counted writes' monotonic times, one per line.
-    private func saveTimes() throws {
-        let text = bootSession + "\n" + times.map { String(format: "%.6f\n", $0) }.joined()
+    private func saveTimes(_ counted: [Double]) throws {
+        let text = bootSession + "\n" + counted.map { String(format: "%.6f\n", $0) }.joined()
         try replaceFile(timesPath, with: Data(text.utf8))
     }
 
