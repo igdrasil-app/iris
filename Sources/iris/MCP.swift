@@ -117,7 +117,7 @@ struct MCP: ParsableCommand {
     @Option(help: "With --http: the file that holds the token. Default: ~/Library/Application Support/Iris/http-token.")
     var tokenFile: String?
 
-    @Option(help: "With --http: the file that names the calendars, note folders and reminder lists callers may read, and whether they may change events and reminders. Default: ~/Library/Application Support/Iris/http-scope.")
+    @Option(help: "With --http: the file that names the calendars, note folders and reminder lists callers may read, whether they may read every contact (all or none), and whether they may change events and reminders. Default: ~/Library/Application Support/Iris/http-scope.")
     var scopeFile: String?
 
     @Option(help: "With --http and writes or reminder writes on: the folder for http-writes.log and http-write-times. Default: ~/Library/Application Support/Iris.")
