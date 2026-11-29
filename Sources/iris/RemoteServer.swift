@@ -547,7 +547,9 @@ final class ScopeChanges {
             case .lists: "Iris could not read your reminder lists just now, so nothing was changed. If Iris has never "
                 + "asked for Reminders, run `iris reminders lists` once and allow it."
             case .folders: "Iris could not read your note folders just now, so nothing was changed. Open Notes and try again."
-            default: "Iris could not read your calendars just now, so nothing was changed."
+            case .calendars: "Iris could not read your calendars just now, so nothing was changed."
+            // Never listed: a tick of Contacts needs no listing.
+            case .contacts: "Iris could not change Contacts just now, so nothing was changed."
             }
             job.done(.failure(IrisError(problem)))
             return next()

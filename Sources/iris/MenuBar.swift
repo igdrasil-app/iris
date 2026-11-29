@@ -1,4 +1,5 @@
 import AppKit
+import Contacts
 import EventKit
 import ServiceManagement
 import Sparkle
@@ -52,11 +53,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     private var scopeFile = ScopeFileState.missing
     private var remembered: SharedBefore = [:]  // what the apps turned off shared before, as last read
     private var listed: [ScopeKind: [ShareItem]] = [:]
-    // One for each app, so a slow one (Notes) holds up only its own submenu.
+    // One for each app with items, so a slow one (Notes) holds up only its own submenu. Contacts has none.
     private lazy var listings = [ScopeKind.calendars, .lists, .folders].map { kind in
         BackgroundCheck(compute: { listShareItems(kind) }) { [weak self] in self?.show(listed: $0, kind) }
     }
     private var timer: Timer?
+    private var contactsTicks = TickCount()
+    private var askingContacts = false  // one Contacts permission dialog at a time
 
     override init() {
         super.init()
@@ -99,17 +102,19 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     private var permissions: Permissions {
         Permissions(calendar: EKEventStore.authorizationStatus(for: .event),
-                    reminders: EKEventStore.authorizationStatus(for: .reminder), notes: notes)
+                    reminders: EKEventStore.authorizationStatus(for: .reminder), notes: notes,
+                    contacts: CNContactStore.authorizationStatus(for: .contacts))
     }
 
     private func model() -> MenuModel {
-        menuModel(remote, permissions, server.status, activity: server.activity, now: activityNow(), fits: headerLineFits)
+        menuModel(remote, permissions, server.status, scopeFile: scopeFile, activity: server.activity, now: activityNow(),
+                  fits: headerLineFits)
     }
 
     private func showMenu() {
         shown?.show(model())
         let permissions = self.permissions
-        shown?.show(shares: [ScopeKind.calendars, .lists, .folders].map { kind in
+        shown?.show(shares: [ScopeKind.calendars, .lists, .folders, .contacts].map { kind in
             shareMenu(kind, scopeFile, shareSource(kind, permissions, listed[kind]), remembered: remembered[kind])
         }, sharedEvents: sharedEventsEntry(scopeFile))
     }
@@ -226,6 +231,9 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         case .askCalendar: allowAccess()
         case .askNotes: allowNotesAccess()
         case .askReminders: allowRemindersAccess()
+        case .askContacts: allowContactsAccess(then: nil)
+        case .contactsRestricted(let shared):
+            showProblem("Contacts access is restricted", contactsRestrictedText(shared: shared))
         case .open(let pane): NSWorkspace.shared.open(pane.url)
         }
     }
@@ -235,6 +243,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         case .tick(let tick): change(tick)
         case .fixFile: offerReset()
         case .ask(let action): perform(action)
+        case .askThen(.askContacts, let tick): allowContactsAccess(then: tick)
+        case .askThen(let action, _): perform(action)
         case .openNotes:
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Notes.app"),
                                                configuration: NSWorkspace.OpenConfiguration())
@@ -244,6 +254,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     /// Writes the tick to the scope file; the rows say what it allows once the check has read it again.
     private func change(_ tick: ScopeTick) {
+        if tick.kind == .contacts { contactsTicks.made() }
         scopeChanges.submit(tick) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -312,6 +323,28 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
                 showError(error)
             }
             refresh()
+        }
+    }
+
+    /// Asks for Contacts here, where the owner is clicking, and only once it is given applies the tick; refused, nothing
+    /// is written, and the row says Needs Access.
+    /// A tick held while the dialog is open is dropped when another Contacts tick was made meanwhile.
+    private func allowContactsAccess(then tick: ScopeTick?) {
+        guard !askingContacts else { return }
+        askingContacts = true
+        NSApp.activate()
+        let held = contactsTicks.count
+        Task {
+            defer { askingContacts = false }
+            let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
+                if let tick, contactsTicks.stands(held) { change(tick) }
+            }
+            readScopeFile()
+            refresh()
+            guard !given else { return }
+            let shared = if case .file(let file) = scopeFile { file.contacts } else { false }
+            showProblem("Contacts access was not given",
+                        contactsRefusedText(held: tick != nil, unchanged: contactsTicks.stands(held), shared: shared))
         }
     }
 
@@ -392,14 +425,53 @@ private func checkRemote() -> RemoteAnswer {
 }
 
 /// The calendars, reminder lists or note folders, looked up only where that cannot show a permission dialog or
-/// open Notes; nil when they could not be listed.
+/// open Notes; nil when they could not be listed. Contacts are shared whole: there is nothing to list.
 private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
-    let arguments = switch kind {
-    case .calendars: ["calendar", "calendars"]
-    case .lists: ["reminders", "lists"]
-    case .folders: ["notes", "folders"]
+    let arguments: [String]
+    switch kind {
+    case .calendars: arguments = ["calendar", "calendars"]
+    case .lists: arguments = ["reminders", "lists"]
+    case .folders: arguments = ["notes", "folders"]
+    case .contacts: return []
     }
     return (try? listWithoutAsking(arguments)).flatMap { shareItems(kind, $0) }
+}
+
+/// The alert when Contacts access is refused from the menu. A held Read Only shared nothing; asked from a Contacts
+/// that is shared, it stays shared, which the alert says only while no Contacts tick came since and the file still
+/// shares them.
+func contactsRefusedText(held: Bool, unchanged: Bool, shared: Bool) -> String {
+    let allow = "To allow it, turn Iris on under System Settings › Privacy & Security › Contacts"
+    if held { return "Nothing was shared. \(allow), then choose Read Only for Contacts again." }
+    guard unchanged && shared else { return "\(allow)." }
+    return "Contacts stay shared, but cannot be read until Iris is given access. \(allow). To stop sharing them, "
+        + "choose Off in the Contacts menu."
+}
+
+/// Off is named only while contacts are shared: then the Contacts menu offers it.
+func contactsRestrictedText(shared: Bool) -> String {
+    "Contacts access is restricted by this Mac's administrator, so Iris cannot read contacts."
+        + (shared ? " Choose Off in the Contacts menu to stop sharing them." : "")
+}
+
+/// How many ticks of one app were made, so one held back (behind a permission dialog) can tell whether another came
+/// after it.
+struct TickCount {
+    private(set) var count = 0
+
+    mutating func made() { count += 1 }
+
+    /// Whether a tick held when the count was `held` may still be made: no other tick came since.
+    func stands(_ held: Int) -> Bool { count == held }
+}
+
+/// Runs `apply` only when `request`, which asks for a permission, answers that it was given; a refusal, as false or
+/// as an error, applies nothing. Whether it was given.
+@MainActor
+func afterAsking(_ request: () async throws -> Bool, apply: () -> Void) async -> Bool {
+    guard (try? await request()) == true else { return false }
+    apply()
+    return true
 }
 
 /// Works out an answer off the main thread, since remote access and the items to share are looked up by child
@@ -449,12 +521,14 @@ struct Permissions {
     let calendar: EKAuthorizationStatus
     let reminders: EKAuthorizationStatus
     let notes: String  // as notesPermission answers
+    let contacts: CNAuthorizationStatus
 }
 
 enum SettingsPane: String {
     case calendars = "Privacy_Calendars"
     case reminders = "Privacy_Reminders"
     case automation = "Privacy_Automation"
+    case contacts = "Privacy_Contacts"
 
     var url: URL { URL(string: "x-apple.systempreferences:com.apple.preference.security?\(rawValue)")! }
 }
@@ -463,6 +537,8 @@ enum RowAction: Equatable {
     case askCalendar
     case askNotes
     case askReminders
+    case askContacts
+    case contactsRestricted(shared: Bool)  // explains, in an alert: nothing to open or ask
     case open(SettingsPane)
 }
 
@@ -509,6 +585,13 @@ enum ShareSource: Equatable {
 
 func shareSource(_ kind: ScopeKind, _ permissions: Permissions, _ listed: [ShareItem]?) -> ShareSource {
     switch kind {
+    case .contacts:
+        switch permissions.contacts {
+        case .authorized: return .listed([])
+        case .notDetermined: return .ask(.askContacts)
+        case .restricted: return .ask(.contactsRestricted(shared: true))
+        default: return .ask(.open(.contacts))
+        }
     case .lists where permissions.reminders == .notDetermined: return .ask(.askReminders)
     case .folders where permissions.notes == "not determined": return .ask(.askNotes)
     case .folders where permissions.notes == "unknown (Notes not running)": return .openNotes
@@ -520,6 +603,7 @@ enum ShareAction: Equatable {
     case tick(ScopeTick)
     case fixFile
     case ask(RowAction)
+    case askThen(RowAction, ScopeTick)  // ask for the access first; the tick only once it is given
     case openNotes
 }
 
@@ -531,7 +615,7 @@ enum ShareEntry: Equatable {
 
 /// A row's submenu: Off, Read Only and, for Calendar and Reminders, Read & Write, one of them ticked; then a line
 /// that says which items, opening `items`: while the app shares something, and while it is off with entries it
-/// shared before remembered, which Read Only may find it cannot share again. A file that cannot be read offers only its
+/// shared before remembered, which Read Only may find it cannot share again. Contacts, shared whole, has no such line. A file that cannot be read offers only its
 /// problem, never a tick that would write over it.
 struct ShareMenu: Equatable {
     let choices: [ShareEntry]
@@ -555,22 +639,39 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
     let writes = switch kind {
     case .calendars: file.writes
     case .lists: file.reminderWrites
-    case .folders: false
+    case .folders, .contacts: false
     }
     // As the system's radio items: choosing the one ticked changes nothing.
-    let levels: [ShareLevel] = kind == .folders ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
+    let levels: [ShareLevel] = kind == .folders || kind == .contacts ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
     let choices = levels.map { level in
         let on = switch level {
         case .off: !shared
         case .readOnly: shared && !writes
         case .readWrite: shared && writes
         }
+        // Contacts never asked: Read Only asks first, here, so no remote call ever has to.
+        if kind == .contacts, level == .readOnly, case .ask(let action) = source {
+            return ShareEntry.choice(level.title, on: on, .askThen(action, .access(kind, level)))
+        }
         return ShareEntry.choice(level.title, on: on, .tick(.access(kind, level)))
+    }
+    if kind == .contacts {
+        // Shared without access: Off, to stop sharing, and the way to give access; no Read Only to choose.
+        if shared, case .ask(let action) = source {
+            let fix = switch action {
+            case .askContacts: "Allow Contacts Access…"
+            case .contactsRestricted: "Restricted on This Mac…"
+            default: "Open Privacy Settings…"
+            }
+            return ShareMenu(choices: [choices[0], .separator, .choice(fix, on: false, .ask(action))], which: nil, items: [])
+        }
+        return ShareMenu(choices: choices, which: nil, items: [])
     }
     let noun = switch kind {
     case .calendars: "Calendars"
     case .lists: "Lists"
     case .folders: "Folders"
+    case .contacts: "Contacts"
     }
     var which = entries == nil ? "All \(noun)" : "Some \(noun)"
     var items: [ShareEntry] = [.choice("All \(noun)", on: entries == nil, .tick(.all(kind))), .separator]
@@ -648,11 +749,14 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// short of full access, Reminders denied or write only, Notes denied. Not determined is no problem for
 /// Reminders or Notes, as for the icon's dot: many people never use them with Iris; `iris reminders lists`
 /// asks for Reminders, and Allow Notes Access… under Settings for Notes. A row that looks well never asks.
+/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first. Shared, as
+/// `scopeFile` says, without access, the Contacts row says Needs Access and keeps its submenu, which offers Off and the
+/// way to give access, or for restricted, why there is none.
 ///
 /// The switch is on while the switch's server runs, starts or cannot start, and while any other server runs; it
 /// cannot be turned off while only others run, since Iris does not stop what it did not start.
 func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: RemoteServerStatus = RemoteServerStatus(),
-               activity: RemoteActivity = RemoteActivity(), now: Date = Date(), fits: (String) -> Bool = { _ in true }) -> MenuModel {
+               scopeFile: ScopeFileState = .missing, activity: RemoteActivity = RemoteActivity(), now: Date = Date(), fits: (String) -> Bool = { _ in true }) -> MenuModel {
     var allows: (AppAccess?) -> String? = { _ in nil }
     if case .known(let state) = remote {
         let listeners = state.listeners
@@ -676,6 +780,13 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
     default: .open(.reminders)
     }
     let state: RemoteState? = if case .known(let state) = remote { state } else { nil }
+    // From the file the submenu edits, known from the first opening, whatever the check answers.
+    let contactsShared = if case .file(let file) = scopeFile { file.contacts } else { false }
+    let contactsFix: RowAction? = switch permissions.contacts {
+    case .authorized, .notDetermined: nil
+    case .restricted: contactsShared ? nil : .contactsRestricted(shared: false)
+    default: contactsShared ? nil : .open(.contacts)
+    }
     // With no server of its own running, any other running is what the menu shows, a failure to start included.
     let outside = server.pid == nil && !otherServers(remote, server).isEmpty
     let failure: String? = if case .failed(let reason) = server.phase, !outside { reason } else { nil }
@@ -683,6 +794,9 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
         row("Calendar", state?.calendar, problem: calendarFix),
         row("Reminders", state?.reminders, problem: remindersFix),
         row("Notes", state?.notes, problem: permissions.notes == "denied" ? .open(.automation) : nil),
+        contactsShared && permissions.contacts != .authorized
+            ? AppRow(title: "Contacts", detail: needsAccess, problem: true, action: nil)
+            : row("Contacts", state?.contacts, problem: contactsFix),
     ], offersNotesAccess: permissions.notes == "not determined",
        switchOn: server.phase != .off || outside, switchEnabled: !outside, failure: failure)
 }
@@ -775,7 +889,7 @@ final class MenuItems {
     let rows: [NSMenuItem]
     let notesAccess = NSMenuItem(title: "Allow Notes Access…", action: #selector(MenuActions.chooseRow), keyEquivalent: "")
     let sharedEvents = NSMenuItem(title: sharedEventsTitle, action: nil, keyEquivalent: "")
-    let shares: [NSMenu]       // the rows' submenus, Calendar, Reminders and Notes
+    let shares: [NSMenu]       // the rows' submenus, Calendar, Reminders, Notes and Contacts
     let which: [NSMenuItem]    // in each, the line that opens its items
     let itemMenus: [NSMenu]    // and the items
     private let target: MenuActions
@@ -794,7 +908,7 @@ final class MenuItems {
         notesAccess.representedObject = RowAction.askNotes
         notesAccess.isHidden = true
         sharedEvents.target = target
-        rows = (0..<3).map { _ in
+        rows = (0..<4).map { _ in
             let item = NSMenuItem(title: "", action: #selector(MenuActions.chooseRow), keyEquivalent: "")
             item.target = target
             return item
@@ -804,8 +918,8 @@ final class MenuItems {
             menu.autoenablesItems = false
             return menu
         }
-        shares = (0..<3).map { _ in menu() }
-        itemMenus = (0..<3).map { _ in menu() }
+        shares = (0..<4).map { _ in menu() }
+        itemMenus = (0..<4).map { _ in menu() }
         which = itemMenus.map { items in
             let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
             item.submenu = items
@@ -833,7 +947,8 @@ final class MenuItems {
         notesAccess.isHidden = !model.offersNotesAccess
     }
 
-    /// The rows' submenus: the choices, then a separator and the items line, both hidden while the app is off. The
+    /// The rows' submenus: the choices (Contacts' can hold a separator), then a separator and the items line, both
+    /// hidden while the app is off. The
     /// same items each time, but for a file that cannot be read, which has only its problem; the items submenu is
     /// changed in place while it keeps its shape (the same separators in the same places), else filled again.
     func show(shares menus: [ShareMenu], sharedEvents entry: ShareEntry) {
@@ -845,9 +960,11 @@ final class MenuItems {
         for (index, share) in menus.enumerated() {
             let menu = shares[index]
             let count = share.choices.count
-            if menu.items.count != count + 2 {
+            let sameShape = menu.items.count == count + 2
+                && zip(menu.items, share.choices).allSatisfy { item, entry in item.isSeparatorItem == (entry == .separator) }
+            if !sameShape {
                 menu.removeAllItems()
-                for _ in share.choices { menu.addItem(NSMenuItem()) }
+                for entry in share.choices { menu.addItem(entry == .separator ? .separator() : NSMenuItem()) }
                 menu.addItem(.separator())
                 menu.addItem(which[index])
             }

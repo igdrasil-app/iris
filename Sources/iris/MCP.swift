@@ -7,7 +7,7 @@ struct MCP: ParsableCommand {
         abstract: "Serve the calendar, notes, reminders and contacts commands as MCP tools over stdio, or the read tools (and, if turned on, the calendar and reminder writes) over HTTP.",
         // Lines stay under 80 columns: help wraps at 80 when piped, and a wrapped command no longer pastes.
         discussion: """
-            Hosts start this, not people. Tools: calendars, events, add_event, update_event, delete_event, note_folders, notes, search_notes, show_note, reminder_lists, reminders, add_reminder, update_reminder, complete_reminder, delete_reminder, contacts, show_contact, with the fields of the commands. Contacts are read only and offered over stdio only, never over HTTP. A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Each host adds iris with its own line; Claude Code, Codex and Grok CLI:
+            Hosts start this, not people. Tools: calendars, events, add_event, update_event, delete_event, note_folders, notes, search_notes, show_note, reminder_lists, reminders, add_reminder, update_reminder, complete_reminder, delete_reminder, contacts, show_contact, with the fields of the commands. Contacts are read only, and offered over HTTP only when the scope file shares them (below). A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Each host adds iris with its own line; Claude Code, Codex and Grok CLI:
 
               claude mcp add --scope user iris -- iris mcp
               codex mcp add iris -- iris mcp
@@ -45,7 +45,7 @@ struct MCP: ParsableCommand {
 
               iris mcp --http
 
-            serves the read tools (calendars, events, note_folders, notes, search_notes, show_note, and reminder_lists and reminders when the scope file names reminder lists), and the calendar and reminder writes only if the scope file turns them on (below), at http://127.0.0.1:8765/mcp, with no sessions: a request gets one JSON reply and a notification an empty 202; a request with an Expect header is refused (417). At most 16 connections and 4 tool calls at a time, and 60 seconds for a request to arrive. It prints one JSON line on stdout once it listens, then one line per request on stderr: time, methods, tool, status, duration; never arguments, results or the token. It listens on 127.0.0.1 only. Iris never makes it reachable from another machine; a proxy of your own can, and then the calendars, notes and reminders in its scope are reachable from wherever that proxy is, behind one token.
+            serves the read tools (calendars, events, note_folders, notes, search_notes, show_note, reminder_lists and reminders when the scope file names reminder lists, and contacts and show_contact when it shares contacts), and the calendar and reminder writes only if the scope file turns them on (below), at http://127.0.0.1:8765/mcp, with no sessions: a request gets one JSON reply and a notification an empty 202; a request with an Expect header is refused (417). At most 16 connections and 4 tool calls at a time, and 60 seconds for a request to arrive. It prints one JSON line on stdout once it listens, then one line per request on stderr: time, methods, tool, status, duration; never arguments, results or the token. It listens on 127.0.0.1 only. Iris never makes it reachable from another machine; a proxy of your own can, and then the calendars, notes, reminders and contacts in its scope are reachable from wherever that proxy is, behind one token.
 
             Every request needs the header Authorization: Bearer <token>. The token is read once at start from --token-file, by default ~/Library/Application Support/Iris/http-token: a file of yours that only you can read (mode 600), holding at least 32 characters. The server never creates it; the menu bar's Remote access switch does when there is none, and so does this:
 
@@ -64,6 +64,12 @@ struct MCP: ParsableCommand {
 
               (umask 077; echo '{"calendars": ["Work"], "folders": "all",
                 "lists": ["Errands"]}' \\
+                > ~/Library/Application\\ Support/Iris/http-scope)
+
+            Contacts are shared whole or not at all: "contacts": "all" offers contacts and show_contact, read only, over every contact; [] or no key offers neither, and any other value stops the start. There are no contact writes over HTTP, and a call never shows the Contacts permission dialog (each carries --never-ask): while Iris was never asked, it answers an error that says to choose Read Only or Allow Contacts Access… under Contacts in the Iris menu:
+
+              (umask 077; echo '{"calendars": ["Work"], "folders": "all",
+                "contacts": "all"}' \\
                 > ~/Library/Application\\ Support/Iris/http-scope)
 
             Calendar writes are off unless the scope file also says "writes": true (false or no key: off; any other value stops the start):
@@ -111,7 +117,7 @@ struct MCP: ParsableCommand {
     @Option(help: "With --http: the file that holds the token. Default: ~/Library/Application Support/Iris/http-token.")
     var tokenFile: String?
 
-    @Option(help: "With --http: the file that names the calendars, note folders and reminder lists callers may read, and whether they may change events and reminders. Default: ~/Library/Application Support/Iris/http-scope.")
+    @Option(help: "With --http: the file that names the calendars, note folders and reminder lists callers may read, whether they may read every contact (all or none), and whether they may change events and reminders. Default: ~/Library/Application Support/Iris/http-scope.")
     var scopeFile: String?
 
     @Option(help: "With --http and writes or reminder writes on: the folder for http-writes.log and http-write-times. Default: ~/Library/Application Support/Iris.")
@@ -161,7 +167,7 @@ private let instructions = """
     reminder needs occurrence, its current due date, and it stays open, due on its next occurrence, \
     unless that was the last one of a series that ends, which completes the reminder itself; \
     a reminder's due date and time are as kept in the reminder, and its at is the moment in the Mac's zone. \
-    Apple Contacts are read only, where contacts and show_contact are offered (over stdio only for now): \
+    Apple Contacts are read only, where contacts and show_contact are offered: \
     contacts finds a contact and its id by name, email address or phone number; show_contact gives the rest of the card. \
     Dates in: 2026-10-13, 2026-10-13T09:00 (local time), or ISO 8601 with an offset or Z; \
     a bare date given as an end (to, end, until) includes that whole day. Dates out: ISO 8601 in the Mac's zone. \

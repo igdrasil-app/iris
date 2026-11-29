@@ -8,7 +8,7 @@ struct Tool {
     let name: String
     let description: String
     let command: [String]
-    /// Which scope option the command takes; nil for none, and then the tool cannot be offered over HTTP.
+    /// Which part of the scope limits the command; nil for none, and then the tool cannot be offered over HTTP.
     let scope: ScopeKind?
     let parameters: [Parameter]
 
@@ -140,6 +140,12 @@ let onlyMineParameter = Parameter(
     name: "onlyMine", kind: .flag,
     description: "Refuse, with nothing changed, an event that has anyone on it besides the Mac's owner: an attendee or an organizer who is not the owner; and span future on a repeating event, since the people on later occurrences cannot be checked. Default: off.",
     flag: "only-mine")
+
+/// Over HTTP this parameter is dropped and --never-ask always pinned in its place (`Tool.limited(to:)`).
+let neverAskParameter = Parameter(
+    name: "neverAsk", kind: .flag,
+    description: "Never show the Contacts permission dialog: when Iris has not been given Contacts access yet, fail instead. Default: off, and the first call asks.",
+    flag: "never-ask")
 
 /// Over HTTP this parameter is dropped and --not-repeating always pinned in its place (`Tool.limited(to:)`).
 let notRepeatingParameter = Parameter(
@@ -287,17 +293,19 @@ let tools: [Tool] = [
         notRepeatingParameter,
     ]),
 
-    // Contacts has no scope key yet, so these are never offered over HTTP.
+    // Over HTTP only when the scope file says "contacts": "all"; contacts are shared whole, so no ids are passed.
     Tool(name: "contacts",
          description: "Find Apple Contacts, read only: id, name, givenName, familyName, organization, emails, phones; every key always there, null when empty. name is the full name as Contacts shows it, for a company card the company, else the first email or phone. emails and phones: [] or [{label, value}], label home, work, mobile and so on, or null. A query with @ matches a whole email address, ignoring case (not part of one); digits, spaces and + - ( ) . with at least 3 digits match a phone number, best given with + and its country code (+1 713 555 0100), as numbers are usually kept that way; anything else matches a name, which can hold several words. Sorted by name ignoring case, then id.",
-         command: ["contacts", "search"], scope: nil, parameters: [
+         command: ["contacts", "search"], scope: .contacts, parameters: [
         Parameter(name: "query", kind: .positional, description: "A name, an email address or a phone number. Not empty.", required: true),
         Parameter(name: "limit", kind: .integer, description: "At most this many contacts, 1 to 200. Default: 25."),
+        neverAskParameter,
     ]),
 
     Tool(name: "show_contact",
          description: "Show one Apple Contact, read only: the keys of contacts, and jobTitle, nickname, addresses ([] or [{label, street, city, state, postalCode, country}]) and birthday (YYYY-MM-DD, or --MM-DD when the year is not set); every key always there, null when empty. A contact's note and image are never read.",
-         command: ["contacts", "show"], scope: nil, parameters: [
+         command: ["contacts", "show"], scope: .contacts, parameters: [
         Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
+        neverAskParameter,
     ]),
 ]

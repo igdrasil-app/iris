@@ -200,7 +200,7 @@ final class ActivityTests: XCTestCase {
         let scope = "/x/scope"
         func state(_ listeners: [(pid_t, ListenerState)], usable: Bool? = true) -> RemoteAnswer {
             .known(RemoteState(scopePath: scope, modified: Date(), usable: usable, problem: nil, calendar: nil, notes: nil,
-                               reminders: nil, eventsWithOtherPeople: false, writesCounted: nil, tools: nil, tokenPath: "/t",
+                               reminders: nil, contacts: nil, eventsWithOtherPeople: false, writesCounted: nil, tools: nil, tokenPath: "/t",
                                tokenExists: true, tokenProblem: nil,
                                listeners: listeners.map { (Listener(pid: $0.0, port: 8765, scopeFile: scope,
                                                                     started: Date(timeIntervalSince1970: Double($0.0))), $0.1) }))

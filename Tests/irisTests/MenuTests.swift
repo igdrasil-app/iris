@@ -1,4 +1,5 @@
 import AppKit
+import Contacts
 import EventKit
 import Sparkle
 import XCTest
@@ -6,14 +7,15 @@ import XCTest
 
 final class MenuTests: XCTestCase {
     private let scope = "/Users/someone/Library/Application Support/Iris/http-scope"
-    private let fine = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted")
+    private let fine = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted", contacts: .authorized)
 
     private func state(usable: Bool? = true, calendar: AppAccess? = AppAccess(access: "read and write", items: .all),
                        notes: AppAccess? = AppAccess(access: "read", items: .all),
                        reminders: AppAccess? = AppAccess(access: "none", items: .named([])),
+                       contacts: AppAccess? = AppAccess(access: "read", items: .all),
                        listeners: [(Int, ListenerState)]) -> RemoteState {
         RemoteState(scopePath: scope, modified: Date(), usable: usable, problem: nil, calendar: calendar, notes: notes,
-                    reminders: reminders, eventsWithOtherPeople: false, writesCounted: nil, tools: nil, tokenPath: "/t",
+                    reminders: reminders, contacts: contacts, eventsWithOtherPeople: false, writesCounted: nil, tools: nil, tokenPath: "/t",
                     tokenExists: true, tokenProblem: nil,
                     listeners: listeners.enumerated().map { index, listener in
                         (Listener(pid: pid_t(100 + index), port: listener.0, scopeFile: scope, started: started(100 + index)), listener.1)
@@ -33,8 +35,8 @@ final class MenuTests: XCTestCase {
         return [model.status] + model.rows.map { "\($0.title): \($0.detail ?? "-")\($0.problem ? " !" : "")" }
     }
 
-    private let usual = ["Calendar: Read & Write", "Reminders: Off", "Notes: Read Only"]
-    private let blank = ["Calendar: -", "Reminders: -", "Notes: -"]
+    private let usual = ["Calendar: Read & Write", "Reminders: Off", "Notes: Read Only", "Contacts: Read Only"]
+    private let blank = ["Calendar: -", "Reminders: -", "Notes: -", "Contacts: -"]
 
     func testBeforeAnAnswer() {
         XCTAssertEqual(shown(.checking), ["Checking…"] + blank)
@@ -45,8 +47,8 @@ final class MenuTests: XCTestCase {
         // The rows say what turning remote access on would allow.
         XCTAssertEqual(shown(.known(state(listeners: []))), ["Remote access off"] + usual)
         // A file that cannot be read allows nothing; a problem the file has is not shown while off.
-        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, listeners: []))),
-                       ["Remote access off", "Calendar: Off", "Reminders: Off", "Notes: Off"])
+        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, contacts: nil, listeners: []))),
+                       ["Remote access off", "Calendar: Off", "Reminders: Off", "Notes: Off", "Contacts: Off"])
         XCTAssertEqual(shown(.known(state(usable: nil, listeners: []))), ["Remote access off"] + usual)
     }
 
@@ -56,15 +58,16 @@ final class MenuTests: XCTestCase {
                        ["Remote access on · restart to apply changes"] + usual)
         // A name that matches nothing: the access stands.
         XCTAssertEqual(shown(.known(state(usable: false, calendar: AppAccess(access: "read", items: .unknown), listeners: [(8788, .current)])), nil, mine),
-                       ["Remote access on · settings have a problem", "Calendar: Read Only", "Reminders: Off", "Notes: Read Only"])
+                       ["Remote access on · settings have a problem", "Calendar: Read Only", "Reminders: Off", "Notes: Read Only",
+                        "Contacts: Read Only"])
         // A problem outweighs a change: a restart would not start. A file that cannot be read says nothing of what runs.
-        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, listeners: [(8788, .changed)])), nil, mine),
+        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, contacts: nil, listeners: [(8788, .changed)])), nil, mine),
                        ["Remote access on · settings have a problem"] + blank)
-        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, listeners: [(8788, .unknown)])), nil, mine),
+        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, contacts: nil, listeners: [(8788, .unknown)])), nil, mine),
                        ["Remote access on · settings have a problem"] + blank)
         // Not checked, since checking would ask for a permission: no problem known.
         XCTAssertEqual(shown(.known(state(usable: nil, calendar: AppAccess(access: "read", items: .unknown), listeners: [(8788, .current)])), nil, mine),
-                       ["On · no activity yet", "Calendar: Read Only", "Reminders: Off", "Notes: Read Only"])
+                       ["On · no activity yet", "Calendar: Read Only", "Reminders: Off", "Notes: Read Only", "Contacts: Read Only"])
         // The last check has not seen the server yet, or not since it started again: the switch's server is on.
         XCTAssertEqual(shown(.known(state(listeners: [])), nil, mine), ["On · no activity yet"] + usual)
         XCTAssertEqual(shown(.checking, nil, mine), ["On · no activity yet"] + blank)
@@ -79,7 +82,7 @@ final class MenuTests: XCTestCase {
                        ["On · run outside Iris · restart to apply changes"] + usual)
         XCTAssertEqual(shown(.known(state(usable: false, listeners: [(8788, .changed)]))),
                        ["On · run outside Iris · settings have a problem"] + usual)
-        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, listeners: [(8788, .unknown)]))),
+        XCTAssertEqual(shown(.known(state(usable: false, calendar: nil, notes: nil, reminders: nil, contacts: nil, listeners: [(8788, .unknown)]))),
                        ["On · run outside Iris · settings have a problem"] + blank)
         // A server on another file: what this file allows is not what it allows, and its problems are not its.
         XCTAssertEqual(shown(.known(state(listeners: [(8770, .otherFile)]))), ["On · run outside Iris"] + blank)
@@ -165,8 +168,9 @@ final class MenuTests: XCTestCase {
         let rows = shown(.known(state(calendar: AppAccess(access: "read", items: .named(["A", "B"])),
                                       notes: AppAccess(access: "none", items: .named([])),
                                       reminders: AppAccess(access: "read and write", items: .named(["A"])),
+                                      contacts: AppAccess(access: "none", items: .named([])),
                                       listeners: [(8788, .current)])))
-        XCTAssertEqual(rows.dropFirst(), ["Calendar: Read Only", "Reminders: Read & Write", "Notes: Off"])
+        XCTAssertEqual(rows.dropFirst(), ["Calendar: Read Only", "Reminders: Read & Write", "Notes: Off", "Contacts: Off"])
     }
 
     func testPermissions() {
@@ -178,43 +182,44 @@ final class MenuTests: XCTestCase {
         }
 
         let others: [RemoteAnswer] = [.known(state(listeners: [(8788, .changed)])),
-                                      .known(state(usable: false, calendar: nil, notes: nil, reminders: nil, listeners: [(8788, .current)])),
+                                      .known(state(usable: false, calendar: nil, notes: nil, reminders: nil, contacts: nil, listeners: [(8788, .current)])),
                                       .known(state(listeners: [(8765, .current), (8788, .current)])),
                                       .known(state(listeners: [(8770, .otherFile)]))]
         for remote in [on, off, .checking, .unknown] + others {
-            XCTAssertEqual(rows(fine, remote).map(\.problem), [false, false, false])
-            XCTAssertEqual(rows(fine, remote).map(\.action), [nil, nil, nil])
+            XCTAssertEqual(rows(fine, remote).map(\.problem), [false, false, false, false])
+            XCTAssertEqual(rows(fine, remote).map(\.action), [nil, nil, nil, nil])
             // Not determined asks, at a click, as the menu always has; the rest open their pane.
             for (status, action) in [(EKAuthorizationStatus.notDetermined, RowAction.askCalendar), (.denied, .open(.calendars)),
                                      (.writeOnly, .open(.calendars)), (.restricted, .open(.calendars))] {
-                let permissions = Permissions(calendar: status, reminders: .fullAccess, notes: "granted")
+                let permissions = Permissions(calendar: status, reminders: .fullAccess, notes: "granted", contacts: .authorized)
                 XCTAssertEqual(rows(permissions, remote), [needs("Calendar", action)] + rows(fine, remote).dropFirst())
             }
             for status in [EKAuthorizationStatus.denied, .writeOnly, .restricted] {
-                let permissions = Permissions(calendar: .fullAccess, reminders: status, notes: "granted")
+                let permissions = Permissions(calendar: .fullAccess, reminders: status, notes: "granted", contacts: .authorized)
                 XCTAssertEqual(rows(permissions, remote)[1], needs("Reminders", .open(.reminders)))
             }
-            let notesDenied = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "denied")
+            let notesDenied = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "denied", contacts: .authorized)
             XCTAssertEqual(rows(notesDenied, remote)[2], needs("Notes", .open(.automation)))
             // Not determined is no problem for Reminders or Notes, and their rows do nothing: Settings offers to ask Notes.
-            let undecided = Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "not determined")
+            let undecided = Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "not determined", contacts: .authorized)
             XCTAssertEqual(rows(undecided, remote), rows(fine, remote))
             XCTAssertTrue(menuModel(remote, undecided).offersNotesAccess)
             XCTAssertFalse(menuModel(remote, fine).offersNotesAccess)
             XCTAssertFalse(menuModel(remote, notesDenied).offersNotesAccess)
         }
 
-        let undecided = Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "not determined")
+        let undecided = Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "not determined", contacts: .authorized)
         XCTAssertEqual(rows(undecided, on), [AppRow(title: "Calendar", detail: "Read & Write", problem: false, action: nil),
                                              AppRow(title: "Reminders", detail: "Off", problem: false, action: nil),
-                                             AppRow(title: "Notes", detail: "Read Only", problem: false, action: nil)])
+                                             AppRow(title: "Notes", detail: "Read Only", problem: false, action: nil),
+                                             AppRow(title: "Contacts", detail: "Read Only", problem: false, action: nil)])
         for notes in ["unknown (Notes not running)", "unknown (-1)"] {
-            XCTAssertEqual(rows(Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: notes), on), rows(fine, on))
+            XCTAssertEqual(rows(Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: notes, contacts: .authorized), on), rows(fine, on))
         }
         // Each app's problem shows on its own row only.
-        let none = Permissions(calendar: .denied, reminders: .denied, notes: "denied")
+        let none = Permissions(calendar: .denied, reminders: .denied, notes: "denied", contacts: .authorized)
         XCTAssertEqual(shown(on, none, mine), ["On · no activity yet", "Calendar: Needs Access !", "Reminders: Needs Access !",
-                                               "Notes: Needs Access !"])
+                                               "Notes: Needs Access !", "Contacts: Read Only"])
     }
 
     func testPanes() {
@@ -265,27 +270,31 @@ final class MenuTests: XCTestCase {
         let off = RemoteServerStatus()
         let failed = RemoteServerStatus(phase: .failed("/x/http-scope: not a JSON object"))
         let states: [(RemoteAnswer, Permissions, RemoteServerStatus, [String])] = [
-            (.checking, fine, off, ["(Iris / Checking…)", "Calendar >", "Reminders >", "Notes >"]),
+            (.checking, fine, off, ["(Iris / Checking…)", "Calendar >", "Reminders >", "Notes >", "Contacts >"]),
             (.known(state(listeners: [(8788, .current)])), fine, mine,
-             ["(Iris / On · no activity yet)", "Calendar [Read & Write] >", "Reminders [Off] >", "Notes [Read Only] >"]),
+             ["(Iris / On · no activity yet)", "Calendar [Read & Write] >", "Reminders [Off] >", "Notes [Read Only] >",
+              "Contacts [Read Only] >"]),
             (.known(state(listeners: [])), fine, off,
-             ["(Iris / Remote access off)", "Calendar [Read & Write] >", "Reminders [Off] >", "Notes [Read Only] >"]),
-            (.known(state(listeners: [(8788, .current)])), Permissions(calendar: .denied, reminders: .fullAccess, notes: "granted"), mine,
-             ["(Iris / On · no activity yet)", "Calendar [Needs Access]", "Reminders [Off] >", "Notes [Read Only] >"]),
-            (.unknown, fine, off, ["(Iris / Remote access unknown)", "Calendar >", "Reminders >", "Notes >"]),
+             ["(Iris / Remote access off)", "Calendar [Read & Write] >", "Reminders [Off] >", "Notes [Read Only] >",
+              "Contacts [Read Only] >"]),
+            (.known(state(listeners: [(8788, .current)])), Permissions(calendar: .denied, reminders: .fullAccess, notes: "granted", contacts: .authorized), mine,
+             ["(Iris / On · no activity yet)", "Calendar [Needs Access]", "Reminders [Off] >", "Notes [Read Only] >",
+              "Contacts [Read Only] >"]),
+            (.unknown, fine, off, ["(Iris / Remote access unknown)", "Calendar >", "Reminders >", "Notes >", "Contacts >"]),
             (.known(state(listeners: [])), fine, failed,
              ["(Iris / Couldn't start)", "Why It Couldn't Start…", "Calendar [Read & Write] >", "Reminders [Off] >",
-              "Notes [Read Only] >"]),
+              "Notes [Read Only] >", "Contacts [Read Only] >"]),
             (.known(state(listeners: [(8788, .current)])), fine, off,
-             ["(Iris / On · run outside Iris)", "Calendar [Read & Write] >", "Reminders [Off] >", "Notes [Read Only] >"]),
+             ["(Iris / On · run outside Iris)", "Calendar [Read & Write] >", "Reminders [Off] >", "Notes [Read Only] >",
+              "Contacts [Read Only] >"]),
         ]
         let header = menu.items[0]
-        let rows = Array(menu.items[3...5])
+        let rows = Array(menu.items[3...6])
         let toggle = items.headerView.toggle
         for (remote, permissions, server, top) in states {
             let model = menuModel(remote, permissions, server)
             items.show(model)
-            let under = top.count == 5 ? 2 : 1
+            let under = top.count == 6 ? 2 : 1
             XCTAssertEqual(described(menu), Array(top.prefix(under)) + ["---"] + top.dropFirst(under)
                            + ["---", "Settings >", "---", "Quit Iris"])
             XCTAssertEqual(toggle.state, model.switchOn ? .on : .off)
@@ -293,7 +302,7 @@ final class MenuTests: XCTestCase {
             // The same items, changed in place.
             XCTAssertTrue(menu.items[0] === header)
             XCTAssertTrue(menu.items[1] === items.failure)
-            XCTAssertTrue(zip(menu.items[3...5], rows).allSatisfy { $0 === $1 })
+            XCTAssertTrue(zip(menu.items[3...6], rows).allSatisfy { $0 === $1 })
             for (item, row) in zip(rows, model.rows) {
                 XCTAssertTrue(item.target === actions)
                 XCTAssertEqual(item.action, #selector(MenuActions.chooseRow))
@@ -321,13 +330,13 @@ final class MenuTests: XCTestCase {
 
         // The submenu enables its items as AppKit validates them, which a test without NSApplication cannot; the
         // version has no action, so it shows as information.
-        let settings = menu.items[7].submenu!
+        let settings = menu.items[8].submenu!
         XCTAssertTrue(settings.autoenablesItems)
         XCTAssertEqual(settings.items.map(\.title), ["Iris 1.0", "Check for Updates…", "Open at Login", "Allow Notes Access…", "",
                                                      "Let Assistants Change Events With Other People"])
         // Offered only while Notes was never asked.
         XCTAssertTrue(settings.items[3].isHidden)
-        items.show(menuModel(.checking, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "not determined")))
+        items.show(menuModel(.checking, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "not determined", contacts: .authorized)))
         XCTAssertFalse(settings.items[3].isHidden)
         XCTAssertEqual(settings.items[3].representedObject as? RowAction, .askNotes)
         XCTAssertNil(settings.items[0].action)
@@ -555,13 +564,13 @@ final class MenuTests: XCTestCase {
         let listed = [ShareItem(id: "l1", name: "Errands", group: "iCloud")]
         XCTAssertEqual(shareSource(.lists, fine, listed), .listed(listed))
         XCTAssertEqual(shareSource(.lists, fine, nil), .loading)
-        XCTAssertEqual(shareSource(.lists, Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "granted"), listed),
+        XCTAssertEqual(shareSource(.lists, Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "granted", contacts: .authorized), listed),
                        .ask(.askReminders))
-        XCTAssertEqual(shareSource(.folders, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "not determined"), nil),
+        XCTAssertEqual(shareSource(.folders, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "not determined", contacts: .authorized), nil),
                        .ask(.askNotes))
-        XCTAssertEqual(shareSource(.folders, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "unknown (Notes not running)"), listed),
+        XCTAssertEqual(shareSource(.folders, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "unknown (Notes not running)", contacts: .authorized), listed),
                        .openNotes)
-        XCTAssertEqual(shareSource(.calendars, Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "not determined"), nil), .loading)
+        XCTAssertEqual(shareSource(.calendars, Permissions(calendar: .fullAccess, reminders: .notDetermined, notes: "not determined", contacts: .authorized), nil), .loading)
     }
 
     /// A submenu as text: ✓ for a tick, () for disabled, an indent per level.
@@ -580,6 +589,99 @@ final class MenuTests: XCTestCase {
         entries.compactMap { entry -> ShareAction? in
             if case .choice(_, _, _, _, let action) = entry { action } else { nil }
         }
+    }
+
+    /// Off: denied is Needs Access, opening its pane, restricted Needs Access, explaining; never asked is no problem, and
+    /// Read Only asks first. Shared without access, as the file the menu edits says, whatever the check answers: Needs
+    /// Access, with the submenu kept, offering Off and the way to give access, or why there is none.
+    func testContactsPermission() {
+        let on = RemoteAnswer.known(state(listeners: [(8788, .current)]))
+        let sharedFile = ScopeFileState.file(ScopeFile(calendars: [], folders: [], contacts: true))
+        let offFile = ScopeFileState.file(ScopeFile(calendars: [], folders: []))
+        func permissions(_ status: CNAuthorizationStatus) -> Permissions {
+            Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted", contacts: status)
+        }
+        for (status, fix, word) in [(CNAuthorizationStatus.notDetermined, RowAction.askContacts, "Allow Contacts Access…"),
+                                    (.denied, .open(.contacts), "Open Privacy Settings…"),
+                                    (.restricted, .contactsRestricted(shared: true), "Restricted on This Mac…")] {
+            // Shared: the row keeps its submenu (no action), from the first opening, before any check has answered.
+            for remote in [on, .checking, .unknown] {
+                XCTAssertEqual(menuModel(remote, permissions(status), scopeFile: sharedFile).rows[3],
+                               AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: nil), "\(status) \(remote)")
+                XCTAssertEqual(menuModel(remote, permissions(status), scopeFile: sharedFile).rows.prefix(3),
+                               menuModel(remote, fine).rows.prefix(3))
+            }
+            let source = shareSource(.contacts, permissions(status), nil)
+            XCTAssertEqual(source, .ask(fix))
+            let menu = shareMenu(.contacts, sharedFile, source)
+            XCTAssertEqual(lines(menu.choices), ["  Off", "---", "  \(word)"])
+            XCTAssertEqual(actions(menu.choices), [.tick(.access(.contacts, .off)), .ask(fix)])
+            XCTAssertNil(menu.which)
+        }
+        // Off: denied opens the pane, as for the other apps; restricted explains, as there is nothing to open.
+        for (status, fix) in [(CNAuthorizationStatus.denied, RowAction.open(.contacts)), (.restricted, .contactsRestricted(shared: false))] {
+            XCTAssertEqual(menuModel(on, permissions(status), scopeFile: offFile).rows[3],
+                           AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: fix))
+        }
+        // Off and never asked: no problem; Read Only asks, and carries the tick to make once access is given.
+        XCTAssertEqual(menuModel(on, permissions(.notDetermined), scopeFile: offFile).rows, menuModel(on, fine, scopeFile: offFile).rows)
+        XCTAssertEqual(actions(shareMenu(.contacts, offFile, .ask(.askContacts)).choices),
+                       [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly))])
+        // Given access, the row says what the check found, as the others do.
+        XCTAssertEqual(menuModel(on, fine, scopeFile: sharedFile).rows[3].detail, "Read Only")
+    }
+
+    /// Refused: a held Read Only shared nothing; asked from a shared Contacts, it says Contacts stay shared only while
+    /// nothing changed since and the file still shares them.
+    func testContactsRefusedText() {
+        XCTAssertTrue(contactsRefusedText(held: true, unchanged: true, shared: false).hasPrefix("Nothing was shared."))
+        XCTAssertTrue(contactsRefusedText(held: false, unchanged: true, shared: true).hasPrefix("Contacts stay shared"))
+        for (unchanged, shared) in [(false, true), (true, false), (false, false)] {
+            XCTAssertFalse(contactsRefusedText(held: false, unchanged: unchanged, shared: shared).contains("stay shared"))
+        }
+    }
+
+    /// A Read Only held while the dialog is open stands only if no other Contacts tick came since.
+    func testTickCount() {
+        var ticks = TickCount()
+        let held = ticks.count
+        XCTAssertTrue(ticks.stands(held))
+        ticks.made()  // Off, chosen while the dialog was open
+        XCTAssertFalse(ticks.stands(held))
+        XCTAssertTrue(ticks.stands(ticks.count))
+    }
+
+    /// The tick waits for the answer, and is made only when access was given.
+    @MainActor
+    func testAfterAsking() async {
+        var order: [String] = []
+        let given = await afterAsking({ order.append("asked"); return true }) { order.append("applied") }
+        XCTAssertEqual(order, ["asked", "applied"])
+        XCTAssertTrue(given)
+        order = []
+        let refused = await afterAsking({ order.append("asked"); return false }) { order.append("applied") }
+        XCTAssertEqual(order, ["asked"])
+        XCTAssertFalse(refused)
+        order = []
+        let failed = await afterAsking({ order.append("asked"); throw IrisError("denied") }) { order.append("applied") }
+        XCTAssertEqual(order, ["asked"])
+        XCTAssertFalse(failed)
+    }
+
+    func testContactsShareMenu() {
+        // Given access, nothing to list or ask: the menu never lists Contacts.
+        XCTAssertEqual(shareSource(.contacts, Permissions(calendar: .denied, reminders: .denied, notes: "denied", contacts: .authorized), nil), .listed([]))
+        let off = shareMenu(.contacts, .missing, .listed([]))
+        XCTAssertEqual(lines(off.choices), ["✓ Off", "  Read Only"])
+        XCTAssertEqual(actions(off.choices), [.tick(.access(.contacts, .off)), .tick(.access(.contacts, .readOnly))])
+        XCTAssertNil(off.which)
+        XCTAssertEqual(off.items, [])
+        // Even with something remembered for it, which is never written: no Choose line.
+        XCTAssertNil(shareMenu(.contacts, .file(ScopeFile(calendars: [], folders: [])), .listed([]), remembered: .entries([])).which)
+        let on = shareMenu(.contacts, .file(ScopeFile(calendars: [], folders: [], contacts: true)), .listed([]))
+        XCTAssertEqual(lines(on.choices), ["  Off", "✓ Read Only"])
+        XCTAssertNil(on.which)
+        XCTAssertEqual(shareMenu(.contacts, .broken("x"), .listed([])).choices.count, 1)
     }
 
     func testShareMenu() {
@@ -687,7 +789,9 @@ final class MenuTests: XCTestCase {
         items.show(menuModel(.checking, fine))
         func show(_ calendars: ScopeFileState, _ source: ShareSource) {
             items.show(shares: [shareMenu(.calendars, calendars, source), shareMenu(.lists, .missing, .loading),
-                                shareMenu(.folders, .missing, .openNotes)], sharedEvents: sharedEventsEntry(calendars))
+                                shareMenu(.folders, .missing, .openNotes),
+                                shareMenu(.contacts, calendars, shareSource(.contacts, fine, nil))],
+                       sharedEvents: sharedEventsEntry(calendars))
         }
         func described(_ menu: NSMenu) -> [String] {
             menu.items.filter { !$0.isHidden }.map { item in
@@ -708,6 +812,27 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(described(items.itemMenus[0]), ["  All Calendars", "---", "(  Loading…)"])
         XCTAssertEqual(described(items.shares[1]), ["✓ Off", "  Read Only", "  Read & Write"])
         XCTAssertEqual(described(items.shares[2]), ["✓ Off", "  Read Only"])
+        // Contacts, shared whole: Off and Read Only, and no line of items, off or on.
+        XCTAssertTrue(items.rows[3].submenu === items.shares[3])
+        XCTAssertEqual(described(items.shares[3]), ["✓ Off", "  Read Only"])
+        show(.file(ScopeFile(calendars: ["c1"], folders: [], contacts: true)), .loading)
+        XCTAssertEqual(described(items.shares[3]), ["  Off", "✓ Read Only"])
+        let readOnly = items.shares[3].items[1]
+        _ = (readOnly.target as? NSObject)?.perform(readOnly.action, with: readOnly)
+        XCTAssertEqual(actions.shared, [.tick(.access(.contacts, .readOnly))])
+        actions.shared = []
+        // Shared without access: Off, a separator, and the fix; then back.
+        let sharedFile = ScopeFileState.file(ScopeFile(calendars: ["c1"], folders: [], contacts: true))
+        items.show(shares: [shareMenu(.calendars, sharedFile, .loading), shareMenu(.lists, .missing, .loading),
+                            shareMenu(.folders, .missing, .openNotes), shareMenu(.contacts, sharedFile, .ask(.askContacts))],
+                   sharedEvents: sharedEventsEntry(sharedFile))
+        XCTAssertEqual(described(items.shares[3]), ["  Off", "---", "  Allow Contacts Access…"])
+        let allow = items.shares[3].items[2]
+        _ = (allow.target as? NSObject)?.perform(allow.action, with: allow)
+        XCTAssertEqual(actions.shared, [.ask(.askContacts)])
+        actions.shared = []
+        show(.file(ScopeFile(calendars: ["c1"], folders: [], contacts: true)), .loading)
+        show(file, .loading)
 
         // The listing comes in: the same items, the line's title changed; its submenu filled again for its new shape.
         let before = items.shares[0].items
@@ -748,7 +873,7 @@ final class MenuTests: XCTestCase {
 
         // Settings: events with other people, enabled only while Calendar is Read & Write. Settings enables its items
         // as AppKit validates them: one without an action is disabled.
-        let settings = menu.items[7].submenu!
+        let settings = menu.items[8].submenu!
         XCTAssertTrue(settings.items.last === items.sharedEvents)
         XCTAssertEqual(described(settings).suffix(2), ["---", "(  Let Assistants Change Events With Other People)"])
         show(.file(ScopeFile(calendars: ["c1"], folders: [], writes: true, sharedEvents: true)), .listed(calendars))
@@ -763,7 +888,7 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(items.sharedEvents.action, #selector(MenuActions.chooseShare))
 
         // A row that needs access has no submenu; given access, it has it again.
-        items.show(menuModel(.checking, Permissions(calendar: .denied, reminders: .fullAccess, notes: "granted")))
+        items.show(menuModel(.checking, Permissions(calendar: .denied, reminders: .fullAccess, notes: "granted", contacts: .authorized)))
         XCTAssertNil(items.rows[0].submenu)
         XCTAssertTrue(items.rows[1].submenu === items.shares[1])
         items.show(menuModel(.checking, fine))
@@ -801,7 +926,7 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(menu.size.width, max(menuWidth, items.headerView.frame.width), accuracy: 1)
         XCTAssertEqual(wider.location - stop.location, max(menuWidth, items.headerView.frame.width) - menuWidth, accuracy: 0.5)
         // Needs Access is in the same place, and a row with nothing known has no word.
-        items.show(menuModel(.checking, Permissions(calendar: .denied, reminders: .fullAccess, notes: "granted")))
+        items.show(menuModel(.checking, Permissions(calendar: .denied, reminders: .fullAccess, notes: "granted", contacts: .authorized)))
         XCTAssertEqual(items.rows[0].attributedTitle?.string, "Calendar\tNeeds Access")
         XCTAssertEqual(items.rows[1].attributedTitle?.string, "Reminders")
     }

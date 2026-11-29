@@ -4,18 +4,21 @@ import Foundation
 // What a caller of `iris mcp --http` may see: the calendars, note folders and reminder lists the owner
 // names in the scope file. The server pins them to ids at start and passes them to every tool call as
 // --allowed-calendars, --allowed-folders or --allowed-lists; the commands treat everything else as not existing.
+// Contacts are shared whole or not at all, so they have no ids to pin.
 
 let defaultScopeFile = "~/Library/Application Support/Iris/http-scope"
 
-/// The option a tool's command takes to be limited to the scope.
+/// What a tool reaches, and so the part of the scope that limits it.
 enum ScopeKind {
-    case calendars, folders, lists
+    case calendars, folders, lists, contacts
 
-    var option: String {
+    /// The option a tool's command takes to be limited to the scope; none for contacts, shared whole or not at all.
+    var option: String? {
         switch self {
         case .calendars: "--allowed-calendars"
         case .folders: "--allowed-folders"
         case .lists: "--allowed-lists"
+        case .contacts: nil
         }
     }
 
@@ -25,6 +28,7 @@ enum ScopeKind {
         case .calendars: "calendars"
         case .folders: "folders"
         case .lists: "lists"
+        case .contacts: "contacts"
         }
     }
 
@@ -36,8 +40,8 @@ enum ScopeKind {
 
 /// The scope file as written: names or ids per kind, nil where it says "all", and no lists where it has
 /// no lists key; whether callers may create, change and delete events in the calendars it names; whether
-/// they may also change and delete events that have other people on them; and whether they may add,
-/// change, complete and delete reminders in the lists it names.
+/// they may also change and delete events that have other people on them; whether they may add,
+/// change, complete and delete reminders in the lists it names; and whether they may read every contact.
 struct ScopeFile: Equatable {
     var calendars: [String]?
     var folders: [String]?
@@ -45,13 +49,16 @@ struct ScopeFile: Equatable {
     var writes = false
     var sharedEvents = false
     var reminderWrites = false
+    var contacts = false
 
+    /// Contacts read as "all" (nil) when shared and [] when not; set, anything but "all" turns them off.
     subscript(kind: ScopeKind) -> [String]? {
         get {
             switch kind {
             case .calendars: calendars
             case .folders: folders
             case .lists: lists
+            case .contacts: contacts ? nil : []
             }
         }
         set {
@@ -59,6 +66,7 @@ struct ScopeFile: Equatable {
             case .calendars: calendars = newValue
             case .folders: folders = newValue
             case .lists: lists = newValue
+            case .contacts: contacts = newValue == nil
             }
         }
     }
@@ -72,12 +80,15 @@ struct HTTPScope {
     var writes = false
     var sharedEvents = false
     var reminderWrites = false
+    var contacts = false
 
+    /// Contacts, shared whole, read as "all" (nil) when shared and none when not.
     func ids(_ kind: ScopeKind) -> Set<String>? {
         switch kind {
         case .calendars: calendars
         case .folders: folders
         case .lists: lists
+        case .contacts: contacts ? nil : []
         }
     }
 }
@@ -87,16 +98,18 @@ private let scopeShape = #"each key holds a list of names or ids, [] for none, o
     + #"an optional "lists" key names reminder lists the same way, none without it; "#
     + #"an optional "writes": true lets callers change events in those calendars, and with it an optional "#
     + #""sharedEvents": true lets them change and delete events that have other people on them; "#
-    + #"an optional "reminderWrites": true, with lists named, lets them change reminders in those lists"#
+    + #"an optional "reminderWrites": true, with lists named, lets them change reminders in those lists; "#
+    + #"an optional "contacts": "all" lets them read every contact, and [] or no key none"#
 
 /// Two keys, calendars and folders, each "all" or a list of strings; the optional lists, the same, and
 /// none when it is not there; and the optional writes, sharedEvents and reminderWrites, each true or false,
-/// sharedEvents true only with writes true, reminderWrites true only with lists named. Anything else is an error.
+/// sharedEvents true only with writes true, reminderWrites true only with lists named; and the optional contacts,
+/// "all" or []. Anything else is an error.
 func parseScopeFile(_ data: Data) throws -> ScopeFile {
     guard let object = try? JSONSerialization.jsonObject(with: data), let keys = object as? [String: Any] else {
         throw IrisError("not a JSON object")
     }
-    if let extra = keys.keys.sorted().first(where: { !["calendars", "folders", "lists", "writes", "sharedEvents", "reminderWrites"].contains($0) }) {
+    if let extra = keys.keys.sorted().first(where: { !["calendars", "folders", "lists", "writes", "sharedEvents", "reminderWrites", "contacts"].contains($0) }) {
         throw IrisError("unknown key \(extra)")
     }
     // JSON true and 1 both arrive as NSNumber, so the type is checked before the value.
@@ -126,11 +139,19 @@ func parseScopeFile(_ data: Data) throws -> ScopeFile {
     if reminderWrites && lists?.isEmpty == true {
         throw IrisError(#""reminderWrites": true needs reminder lists in "lists"; without them it would mean nothing"#)
     }
+    // Contacts have no groups to choose from: every one, or none.
+    let contacts: Bool
+    switch keys["contacts"] {
+    case nil: contacts = false
+    case let value as String where value == "all": contacts = true
+    case let value as [Any] where value.isEmpty: contacts = false
+    default: throw IrisError(#"contacts must be "all" or [], since contacts are shared whole or not at all"#)
+    }
     return ScopeFile(calendars: try entries("calendars"), folders: try entries("folders"), lists: lists,
-                     writes: writes, sharedEvents: sharedEvents, reminderWrites: reminderWrites)
+                     writes: writes, sharedEvents: sharedEvents, reminderWrites: reminderWrites, contacts: contacts)
 }
 
-/// The file as the menu bar writes it: every key that holds items, "lists" too, and each flag only when true;
+/// The file as the menu bar writes it: every key that holds items, "lists" too, and each flag, and "contacts", only when on;
 /// keys sorted and one entry to a line, so a person can still read and edit it.
 func encodeScopeFile(_ file: ScopeFile) -> Data {
     var keys: [String: Any] = [:]
@@ -140,12 +161,13 @@ func encodeScopeFile(_ file: ScopeFile) -> Data {
     for (key, on) in [("writes", file.writes), ("sharedEvents", file.sharedEvents), ("reminderWrites", file.reminderWrites)] where on {
         keys[key] = true
     }
+    if file.contacts { keys["contacts"] = "all" }
     // Nothing here can fail to encode: strings, lists of strings and booleans.
     let data = try! JSONSerialization.data(withJSONObject: keys, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     return data + Data("\n".utf8)
 }
 
-/// What a remote assistant may do in one app, as a row and its submenu show it. Notes has no Read & Write.
+/// What a remote assistant may do in one app, as a row and its submenu show it. Notes and Contacts have no Read & Write.
 enum ShareLevel {
     case off, readOnly, readWrite
 
@@ -178,6 +200,7 @@ enum ScopeTick: Equatable {
     /// it changes which items are shared, by id, or turns an app that shares none on again with entries it shared
     /// before.
     func needsListing(_ file: ScopeFile, _ remembered: SharedBefore) -> Bool {
+        if kind == .contacts { return false }
         switch self {
         case .item, .remove:
             return true
@@ -217,10 +240,23 @@ typealias SharedBefore = [ScopeKind: Remembered]
 ///
 /// A tick that leaves an app sharing none (Off, its last item unticked, its last Missing entry removed) remembers its
 /// key as it was. Nothing is remembered for an app that shares: what was is forgotten, for every app.
+///
+/// Contacts are shared whole: Off turns them off and Read Only on, with nothing remembered; any other tick of
+/// Contacts changes nothing.
 func applying(_ tick: ScopeTick, to file: ScopeFile, items: [Named],
               remembered: SharedBefore = [:]) -> (file: ScopeFile, remembered: SharedBefore) {
     let kind = tick.kind
     var remembered = remembered.filter { file[$0.key] == [] }
+    if kind == .contacts {
+        var changed = file
+        switch tick {
+        case .access(_, .off): changed.contacts = false
+        case .access(_, .readOnly): changed.contacts = true
+        default: break
+        }
+        remembered[.contacts] = nil
+        return (changed, remembered)
+    }
     var changed = file
     switch tick {
     case .access(_, let level):
@@ -237,7 +273,7 @@ func applying(_ tick: ScopeTick, to file: ScopeFile, items: [Named],
         switch kind {
         case .calendars: changed.writes = level == .readWrite
         case .lists: changed.reminderWrites = level == .readWrite
-        case .folders: break
+        case .folders, .contacts: break
         }
     case .all:
         changed[kind] = nil
@@ -257,7 +293,7 @@ func applying(_ tick: ScopeTick, to file: ScopeFile, items: [Named],
         switch kind {
         case .calendars: changed.writes = false
         case .lists: changed.reminderWrites = false
-        case .folders: break
+        case .folders, .contacts: break
         }
     default:
         break
@@ -268,7 +304,7 @@ func applying(_ tick: ScopeTick, to file: ScopeFile, items: [Named],
         if !changed.writes { changed.sharedEvents = false }
     case .lists:
         if changed.lists == [] { changed.reminderWrites = false }
-    case .folders:
+    case .folders, .contacts:
         break
     }
     if changed[kind] != [] {
@@ -310,10 +346,13 @@ func checkedApplying(_ tick: ScopeTick, to file: ScopeFile, items: [Named],
                      remembered: SharedBefore = [:]) throws -> (file: ScopeFile, remembered: SharedBefore) {
     let changed = applying(tick, to: file, items: items, remembered: remembered)
     let kind = tick.kind
+    // Shared whole: nothing named, nothing remembered, nothing to refuse.
+    if kind == .contacts { return changed }
     let (noun, things, app) = switch kind {
     case .calendars: ("calendar", "Calendars", "Calendar")
     case .lists: ("reminder list", "Lists", "Reminders")
     case .folders: ("folder", "Folders", "Notes")
+    case .contacts: ("contact", "Contacts", "Contacts")
     }
     if case .access(_, let level) = tick, level != .off, changed.file[kind] == [] {
         throw IrisError("None of the \(things.lowercased()) shared before can be shared again, so nothing was changed. "
@@ -552,7 +591,7 @@ struct PinnedScope {
     var http: HTTPScope {
         HTTPScope(calendars: calendars.map { Set($0.map(\.id)) }, folders: folders.map { Set($0.map(\.id)) },
                   lists: lists.map { Set($0.map(\.id)) }, writes: file.writes, sharedEvents: file.sharedEvents,
-                  reminderWrites: file.reminderWrites)
+                  reminderWrites: file.reminderWrites, contacts: file.contacts)
     }
 }
 
@@ -681,6 +720,7 @@ func allowedHelp(_ kind: ScopeKind) -> ArgumentHelp {
     case .calendars: ("calendars and their events", "iris calendar calendars")
     case .folders: ("folders and the notes they show", "iris notes folders")
     case .lists: ("lists and their reminders", "iris reminders lists")
+    case .contacts: preconditionFailure("contacts are shared whole: their commands take no scope option")
     }
     return ArgumentHelp("A JSON array of ids from `\(listing)`, as `iris mcp --http` passes them: only these \(things) exist for this command, anything else gets the error for one that does not exist, and a name matches only among these. [] allows none. Default: no limit.",
                         valueName: "ids")
@@ -690,7 +730,10 @@ extension Tool {
     /// This tool with the scope's ids for its kind right after the command, none where the scope file says
     /// "all". A tool that takes onlyMine also gets --only-mine in its command, and loses the parameter, unless
     /// the scope file says "sharedEvents": true; one that takes notRepeating always gets --not-repeating, and
-    /// loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped.
+    /// loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped, and so is
+    /// one the scope limits that has no option to carry it: a contacts tool when the scope does not share contacts. One
+    /// that takes neverAsk always gets --never-ask, and loses the parameter, so a remote call never shows the Contacts
+    /// permission dialog.
     func limited(to scope: HTTPScope) throws -> Tool {
         guard let kind = self.scope else {
             throw IrisError("\(name) cannot be limited to the scope file, so it cannot be offered over HTTP")
@@ -698,9 +741,16 @@ extension Tool {
         var command = self.command
         var parameters = self.parameters
         if let ids = scope.ids(kind) {
+            guard let option = kind.option else {
+                throw IrisError("\(name) has no option to limit it to the scope file, so it cannot be offered over HTTP")
+            }
             let json = String(decoding: try JSONSerialization.data(withJSONObject: ids.sorted(), options: .withoutEscapingSlashes),
                               as: UTF8.self)
-            command += [kind.option, json]
+            command += [option, json]
+        }
+        if parameters.contains(where: { $0.name == neverAskParameter.name }) {
+            command.append("--never-ask")
+            parameters.removeAll { $0.name == neverAskParameter.name }
         }
         if !scope.sharedEvents && parameters.contains(where: { $0.name == onlyMineParameter.name }) {
             command.append("--only-mine")
