@@ -327,10 +327,13 @@ final class ScopeTests: XCTestCase {
             XCTAssertTrue(shown.neverAsk, word)
             XCTAssertEqual(shown.id, word)
         }
-        XCTAssertThrowsError(try search.argv(["query": "a", "neverAsk": false]))
-        // Over stdio it is not passed: the first run asks, as before.
+        // Not offered over HTTP: a caller cannot send it either way.
+        for value in [true, false] { XCTAssertThrowsError(try search.argv(["query": "a", "neverAsk": value])) }
+        XCTAssertNil((search.definition["inputSchema"] as? [String: Any]).flatMap { $0["properties"] as? [String: Any] }?["neverAsk"])
+        // Over stdio it is the caller's, off by default: the first run asks, as before.
         let stdio = try XCTUnwrap(tools.first { $0.name == "contacts" })
         XCTAssertFalse(try ContactSearch.parse(Array(try stdio.argv(["query": "a"]).dropFirst(2))).neverAsk)
+        XCTAssertTrue(try ContactSearch.parse(Array(try stdio.argv(["query": "a", "neverAsk": true]).dropFirst(2))).neverAsk)
     }
 
     /// Never asked, a command that may not ask refuses with the menu's way out; one that may, asks. Denied is denied.
@@ -339,7 +342,7 @@ final class ScopeTests: XCTestCase {
         XCTAssertNil(contactsRefusal(.authorized, neverAsk: false))
         XCTAssertNil(contactsRefusal(.notDetermined, neverAsk: false))
         XCTAssertEqual(contactsRefusal(.notDetermined, neverAsk: true),
-                       "Iris has not been given Contacts access yet; choose Read Only for Contacts in the Iris menu on the Mac")
+                       "Iris has not been given Contacts access yet; open the Iris menu on the Mac and choose Allow Contacts Access… under Contacts")
         for status in [CNAuthorizationStatus.denied, .restricted] {
             for neverAsk in [false, true] {
                 XCTAssertEqual(contactsRefusal(status, neverAsk: neverAsk)?.hasPrefix("contacts access denied"), true)

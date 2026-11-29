@@ -141,6 +141,12 @@ let onlyMineParameter = Parameter(
     description: "Refuse, with nothing changed, an event that has anyone on it besides the Mac's owner: an attendee or an organizer who is not the owner; and span future on a repeating event, since the people on later occurrences cannot be checked. Default: off.",
     flag: "only-mine")
 
+/// Over HTTP this parameter is dropped and --never-ask always pinned in its place (`Tool.limited(to:)`).
+let neverAskParameter = Parameter(
+    name: "neverAsk", kind: .flag,
+    description: "Never show the Contacts permission dialog: when Iris has not been given Contacts access yet, fail instead. Default: off, and the first call asks.",
+    flag: "never-ask")
+
 /// Over HTTP this parameter is dropped and --not-repeating always pinned in its place (`Tool.limited(to:)`).
 let notRepeatingParameter = Parameter(
     name: "notRepeating", kind: .flag,
@@ -293,11 +299,13 @@ let tools: [Tool] = [
          command: ["contacts", "search"], scope: .contacts, parameters: [
         Parameter(name: "query", kind: .positional, description: "A name, an email address or a phone number. Not empty.", required: true),
         Parameter(name: "limit", kind: .integer, description: "At most this many contacts, 1 to 200. Default: 25."),
+        neverAskParameter,
     ]),
 
     Tool(name: "show_contact",
          description: "Show one Apple Contact, read only: the keys of contacts, and jobTitle, nickname, addresses ([] or [{label, street, city, state, postalCode, country}]) and birthday (YYYY-MM-DD, or --MM-DD when the year is not set); every key always there, null when empty. A contact's note and image are never read.",
          command: ["contacts", "show"], scope: .contacts, parameters: [
         Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
+        neverAskParameter,
     ]),
 ]
