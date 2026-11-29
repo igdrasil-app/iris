@@ -156,8 +156,8 @@ final class ScopeTests: XCTestCase {
                 }
             }
         }
-        // No other tool gets it.
-        for tool in tools where tool.name != "delete_reminder" {
+        // No other tool that can be offered over HTTP gets it.
+        for tool in tools where tool.name != "delete_reminder" && tool.scope != nil {
             XCTAssertFalse(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil)).command.contains("--not-repeating"),
                            tool.name)
         }

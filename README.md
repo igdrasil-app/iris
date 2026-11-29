@@ -1,9 +1,9 @@
 # iris
 
-Apple Calendar, Notes and Reminders for the agents you already run: Claude Code, Cursor, Codex, OpenClaw.
+Apple Calendar, Notes, Reminders and Contacts for the agents you already run: Claude Code, Cursor, Codex, OpenClaw.
 One signed app that holds the permissions, a CLI and an MCP server.
 
-Calendar: read and write. Notes: read. Reminders: read, add, change, complete and delete.
+Calendar: read and write. Notes: read. Reminders: read, add, change, complete and delete. Contacts: read, on the command line and `iris mcp` over stdio.
 
 ## Why
 
@@ -26,7 +26,7 @@ While it runs, the menu bar app updates Iris itself: it checks once a day, offer
 
 ## What Iris sends
 
-Iris reads your calendars, notes and reminders on this Mac and never uploads them; only an assistant you connect gets what it asks for. Your accounts' own syncing (iCloud and others) carries on as before. Iris itself makes only the requests below. None carries an account, an install id or anything from your calendars, notes or reminders. Like any request, each one reveals your IP address to the server, and macOS adds your preferred languages (`Accept-Language`).
+Iris reads your calendars, notes, reminders and contacts on this Mac and never uploads them; only an assistant you connect gets what it asks for. Your accounts' own syncing (iCloud and others) carries on as before. Iris itself makes only the requests below. None carries an account, an install id or anything from your calendars, notes, reminders or contacts. Like any request, each one reveals your IP address to the server, and macOS adds your preferred languages (`Accept-Language`).
 
 - **The menu bar app's update check**, once a day and on Check for Updates…. It asks `https://updates.igdrasil.app/iris/appcast.xml` for the latest version, identified as `User-Agent: Iris/<version> Sparkle/<version>`, with no system profile. To know how many copies are in use, that server adds 1 to the day's count for the version and the country Cloudflare derives from the connection. It stores nothing else: no IP address, no request log. Its code is public, in [homebrew-tap/stats](https://github.com/igdrasil-app/homebrew-tap/tree/main/stats).
 - **An update** is downloaded from the tap's GitHub releases, like `brew install`, with the same `User-Agent: Iris/<version> Sparkle/<version>`. That happens when you accept it, or by itself if you chose to download and install updates automatically.
@@ -35,7 +35,7 @@ Iris reads your calendars, notes and reminders on this Mac and never uploads the
 ## Use
 
     iris --help
-    iris status                                                     # Calendar, Notes and Reminders permission state, never prompts
+    iris status                                                     # Calendar, Notes, Reminders and Contacts permission state, never prompts
     iris doctor                                                     # version, path, permission state, newer release if any
     iris calendar calendars                                         # id, title, writable, source
     iris calendar events                                            # next 7 days, every calendar
@@ -58,6 +58,8 @@ Iris reads your calendars, notes and reminders on this Mac and never uploads the
     iris reminders complete <id>                                    # --undo opens it again; a repeat once more changes nothing
     iris reminders complete <id> --occurrence 2026-10-14            # a repeating one: its current due date; it moves to the next
     iris reminders delete <id>                                      # a repeating reminder is deleted whole; --not-repeating refuses it unless it has ended
+    iris contacts search "Ann Lee" --limit 10                       # by name; with @ by email, digits by phone; id, name, emails, phones
+    iris contacts show <id>                                         # one contact: addresses, birthday, job title, nickname; never its note
     iris mcp                                                        # MCP server over stdio; hosts start it, see below
     iris mcp --http                                                 # over HTTP on 127.0.0.1:8765, behind a token: reads, writes if turned on
 
@@ -71,7 +73,7 @@ Dates in are `2026-10-13`, `2026-10-13T09:00` (local time) or ISO 8601 with an o
 
 ## Hosts
 
-`iris mcp` serves the calendar, notes and reminders commands as MCP tools over stdio: `calendars`, `events`, `add_event`, `update_event`, `delete_event`, `note_folders`, `notes`, `search_notes`, `show_note`, `reminder_lists`, `reminders`, `add_reminder`, `update_reminder`, `complete_reminder`, `delete_reminder`, with the fields of the commands. A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Any host that starts local MCP servers can use it. Claude Code, Codex and Grok CLI:
+`iris mcp` serves the calendar, notes, reminders and contacts commands as MCP tools over stdio: `calendars`, `events`, `add_event`, `update_event`, `delete_event`, `note_folders`, `notes`, `search_notes`, `show_note`, `reminder_lists`, `reminders`, `add_reminder`, `update_reminder`, `complete_reminder`, `delete_reminder`, `contacts`, `show_contact`, with the fields of the commands. Contacts are read only and offered over stdio only, never over HTTP. A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Any host that starts local MCP servers can use it. Claude Code, Codex and Grok CLI:
 
     claude mcp add --scope user iris -- iris mcp
     codex mcp add iris -- iris mcp
@@ -153,7 +155,7 @@ Assistants that run in a vendor's cloud, such as Grok Bot, the Meta Muse app and
 
     make app                     # universal swift build, bundle as build/Iris.app, codesign; needs a Developer ID certificate
     build/Iris.app/Contents/MacOS/iris status
-    swift test                   # the HTTP gate (token, Origin, path, method, body framing), scope (who sees what), write guards, events with other people on them, alarm minutes, availability, attendees, the Reminders prompt time limit, how a reminder's due and priority read and are written, the start date that follows an update's due, how alarms move with the due, the due filter and the order of reminders, what complete does with a reminder and which reminder is the occurrence it completed, the repeat options add takes and the rule they make, what remote status reads from a scope file and a server's arguments, and what the menu's ticks write to the scope file
+    swift test                   # the HTTP gate (token, Origin, path, method, body framing), scope (who sees what), write guards, events with other people on them, alarm minutes, availability, attendees, the Reminders prompt time limit, how a reminder's due and priority read and are written, the start date that follows an update's due, how alarms move with the due, the due filter and the order of reminders, what complete does with a reminder and which reminder is the occurrence it completed, the repeat options add takes and the rule they make, what remote status reads from a scope file and a server's arguments, what the menu's ticks write to the scope file, and how a contact query is read and a contact printed
     ./release.sh                 # the version in Info.plist: notarize, tar, GitHub release, bump the cask and the Sparkle appcast
                                  # bump CFBundleVersion with the version; Sparkle compares only that, and release.sh refuses a repeat
                                  # over SSH or from an agent, where the keychain cannot prompt: NOTARY_KEY=<p8> NOTARY_KEY_ID=<id> NOTARY_ISSUER=<uuid> SPARKLE_KEY=<file> ./release.sh
