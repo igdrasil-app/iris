@@ -289,7 +289,7 @@ let tools: [Tool] = [
 
     // Contacts has no scope key yet, so these are never offered over HTTP.
     Tool(name: "contacts",
-         description: "Find Apple Contacts, read only: id, name, givenName, familyName, organization, emails, phones; every key always there, null when empty. name is the full name as Contacts shows it, for a company card the company, else the first email or phone. emails and phones: [] or [{label, value}], label home, work, mobile and so on, or null. A query with @ matches an email address; digits, spaces and + - ( ) . with at least 3 digits match a phone number; anything else matches a name, which can hold several words. Sorted by name ignoring case, then id.",
+         description: "Find Apple Contacts, read only: id, name, givenName, familyName, organization, emails, phones; every key always there, null when empty. name is the full name as Contacts shows it, for a company card the company, else the first email or phone. emails and phones: [] or [{label, value}], label home, work, mobile and so on, or null. A query with @ matches a whole email address, ignoring case (not part of one); digits, spaces and + - ( ) . with at least 3 digits match a phone number, best given with + and its country code (+1 713 555 0100), as numbers are usually kept that way; anything else matches a name, which can hold several words. Sorted by name ignoring case, then id.",
          command: ["contacts", "search"], scope: nil, parameters: [
         Parameter(name: "query", kind: .positional, description: "A name, an email address or a phone number. Not empty.", required: true),
         Parameter(name: "limit", kind: .integer, description: "At most this many contacts, 1 to 200. Default: 25."),

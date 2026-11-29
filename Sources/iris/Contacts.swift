@@ -21,10 +21,12 @@ struct ContactSearch: AsyncParsableCommand {
         commandName: "search",
         abstract: "Find contacts by name, email address or phone number.",
         discussion: """
-            A query with @ in it finds contacts with that email address, ignoring case. A query of digits, \
-            spaces and + - ( ) . with at least 3 digits finds contacts with that phone number, as Contacts \
-            matches numbers; a country code on one side only is matched as well as Contacts can. Anything \
-            else finds contacts matching that name, which can hold several words.
+            A query with @ in it finds contacts with that whole email address, ignoring case; part of an \
+            address, such as a domain, finds none. A query of digits, spaces and + - ( ) . with at least 3 \
+            digits finds contacts with that phone number, as Contacts matches numbers: give it with + and its \
+            country code, +1 713 555 0100, since numbers are usually kept that way and one without a country \
+            code is often not found. Anything else finds contacts matching that name, which can hold several \
+            words; a company card is found by its company name.
 
             Each contact has every one of these keys, always there, null when empty. id: for `iris contacts \
             show`. name: the full name as Contacts shows it; for a company card the company; else the first \
