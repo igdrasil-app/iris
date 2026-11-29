@@ -106,7 +106,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     }
 
     private func model() -> MenuModel {
-        menuModel(remote, permissions, server.status, activity: server.activity, now: activityNow(), fits: headerLineFits)
+        menuModel(remote, permissions, server.status, scopeFile: scopeFile, activity: server.activity, now: activityNow(),
+                  fits: headerLineFits)
     }
 
     private func showMenu() {
@@ -230,6 +231,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         case .askNotes: allowNotesAccess()
         case .askReminders: allowRemindersAccess()
         case .askContacts: allowContactsAccess(then: nil)
+        case .contactsRestricted:
+            showProblem("Contacts access is restricted", contactsRestrictedText)
         case .open(let pane): NSWorkspace.shared.open(pane.url)
         }
     }
@@ -332,16 +335,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
             let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
                 if let tick, contactsTicks.stands(held) { change(tick) }
             }
+            readScopeFile()
             refresh()
             guard !given else { return }
-            let allow = "To allow it, turn Iris on under System Settings › Privacy & Security › Contacts"
-            if tick == nil {
-                showProblem("Contacts access was not given", "Contacts stay shared, but cannot be read until Iris is given "
-                    + "access. \(allow). To stop sharing them, choose Off in the Contacts menu.")
-            } else {
-                showProblem("Contacts access was not given", "Nothing was shared. \(allow), then choose Read Only for "
-                    + "Contacts again.")
-            }
+            let shared = if case .file(let file) = scopeFile { file.contacts } else { false }
+            showProblem("Contacts access was not given",
+                        contactsRefusedText(held: tick != nil, unchanged: contactsTicks.stands(held), shared: shared))
         }
     }
 
@@ -434,6 +433,20 @@ private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
     return (try? listWithoutAsking(arguments)).flatMap { shareItems(kind, $0) }
 }
 
+/// The alert when Contacts access is refused from the menu. A held Read Only shared nothing; asked from a Contacts
+/// that is shared, it stays shared, which the alert says only while no Contacts tick came since and the file still
+/// shares them.
+func contactsRefusedText(held: Bool, unchanged: Bool, shared: Bool) -> String {
+    let allow = "To allow it, turn Iris on under System Settings › Privacy & Security › Contacts"
+    if held { return "Nothing was shared. \(allow), then choose Read Only for Contacts again." }
+    guard unchanged && shared else { return "\(allow)." }
+    return "Contacts stay shared, but cannot be read until Iris is given access. \(allow). To stop sharing them, "
+        + "choose Off in the Contacts menu."
+}
+
+let contactsRestrictedText = "Contacts access is restricted by this Mac's administrator, so Iris cannot read contacts. "
+    + "Choose Off in the Contacts menu to stop sharing them."
+
 /// How many ticks of one app were made, so one held back (behind a permission dialog) can tell whether another came
 /// after it.
 struct TickCount {
@@ -518,6 +531,7 @@ enum RowAction: Equatable {
     case askNotes
     case askReminders
     case askContacts
+    case contactsRestricted  // explains, in an alert: nothing to open or ask
     case open(SettingsPane)
 }
 
@@ -568,6 +582,7 @@ func shareSource(_ kind: ScopeKind, _ permissions: Permissions, _ listed: [Share
         switch permissions.contacts {
         case .authorized: return .listed([])
         case .notDetermined: return .ask(.askContacts)
+        case .restricted: return .ask(.contactsRestricted)
         default: return .ask(.open(.contacts))
         }
     case .lists where permissions.reminders == .notDetermined: return .ask(.askReminders)
@@ -636,7 +651,11 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
     if kind == .contacts {
         // Shared without access: Off, to stop sharing, and the way to give access; no Read Only to choose.
         if shared, case .ask(let action) = source {
-            let fix = action == .askContacts ? "Allow Contacts Access…" : "Open Privacy Settings…"
+            let fix = switch action {
+            case .askContacts: "Allow Contacts Access…"
+            case .contactsRestricted: "Restricted on This Mac…"
+            default: "Open Privacy Settings…"
+            }
             return ShareMenu(choices: [choices[0], .separator, .choice(fix, on: false, .ask(action))], which: nil, items: [])
         }
         return ShareMenu(choices: choices, which: nil, items: [])
@@ -723,13 +742,14 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// short of full access, Reminders denied or write only, Notes denied. Not determined is no problem for
 /// Reminders or Notes, as for the icon's dot: many people never use them with Iris; `iris reminders lists`
 /// asks for Reminders, and Allow Notes Access… under Settings for Notes. A row that looks well never asks.
-/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first. Shared
-/// without access, the Contacts row says Needs Access and keeps its submenu, which offers Off and the way to give access.
+/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first. Shared, as
+/// `scopeFile` says, without access, the Contacts row says Needs Access and keeps its submenu, which offers Off and the
+/// way to give access, or for restricted, why there is none.
 ///
 /// The switch is on while the switch's server runs, starts or cannot start, and while any other server runs; it
 /// cannot be turned off while only others run, since Iris does not stop what it did not start.
 func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: RemoteServerStatus = RemoteServerStatus(),
-               activity: RemoteActivity = RemoteActivity(), now: Date = Date(), fits: (String) -> Bool = { _ in true }) -> MenuModel {
+               scopeFile: ScopeFileState = .missing, activity: RemoteActivity = RemoteActivity(), now: Date = Date(), fits: (String) -> Bool = { _ in true }) -> MenuModel {
     var allows: (AppAccess?) -> String? = { _ in nil }
     if case .known(let state) = remote {
         let listeners = state.listeners
@@ -753,9 +773,11 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
     default: .open(.reminders)
     }
     let state: RemoteState? = if case .known(let state) = remote { state } else { nil }
-    let contactsShared = state?.contacts?.access == "read"
+    // From the file the submenu edits, known from the first opening, whatever the check answers.
+    let contactsShared = if case .file(let file) = scopeFile { file.contacts } else { false }
     let contactsFix: RowAction? = switch permissions.contacts {
     case .authorized, .notDetermined: nil
+    case .restricted: contactsShared ? nil : .contactsRestricted
     default: contactsShared ? nil : .open(.contacts)
     }
     // With no server of its own running, any other running is what the menu shows, a failure to start included.

@@ -342,7 +342,7 @@ final class ScopeTests: XCTestCase {
         XCTAssertNil(contactsRefusal(.authorized, neverAsk: false))
         XCTAssertNil(contactsRefusal(.notDetermined, neverAsk: false))
         XCTAssertEqual(contactsRefusal(.notDetermined, neverAsk: true),
-                       "Iris has not been given Contacts access yet; open the Iris menu on the Mac and choose Allow Contacts Access… under Contacts")
+                       "Iris has not been given Contacts access yet; open the Iris menu on the Mac and, under Contacts, choose Read Only or Allow Contacts Access…")
         for status in [CNAuthorizationStatus.denied, .restricted] {
             for neverAsk in [false, true] {
                 XCTAssertEqual(contactsRefusal(status, neverAsk: neverAsk)?.hasPrefix("contacts access denied"), true)

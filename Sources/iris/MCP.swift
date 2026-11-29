@@ -66,7 +66,7 @@ struct MCP: ParsableCommand {
                 "lists": ["Errands"]}' \\
                 > ~/Library/Application\\ Support/Iris/http-scope)
 
-            Contacts are shared whole or not at all: "contacts": "all" offers contacts and show_contact, read only, over every contact; [] or no key offers neither, and any other value stops the start. There are no contact writes over HTTP, and a call never shows the Contacts permission dialog (each carries --never-ask): while Iris was never asked, it answers an error that says to choose Allow Contacts Access… under Contacts in the Iris menu:
+            Contacts are shared whole or not at all: "contacts": "all" offers contacts and show_contact, read only, over every contact; [] or no key offers neither, and any other value stops the start. There are no contact writes over HTTP, and a call never shows the Contacts permission dialog (each carries --never-ask): while Iris was never asked, it answers an error that says to choose Read Only or Allow Contacts Access… under Contacts in the Iris menu:
 
               (umask 077; echo '{"calendars": ["Work"], "folders": "all",
                 "contacts": "all"}' \\

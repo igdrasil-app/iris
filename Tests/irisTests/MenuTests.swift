@@ -591,22 +591,26 @@ final class MenuTests: XCTestCase {
         }
     }
 
-    /// Off: denied or restricted is Needs Access, opening its pane; never asked is no problem, and Read Only asks first.
-    /// Shared without access: Needs Access, with the submenu kept, offering Off and the way to give access.
+    /// Off: denied is Needs Access, opening its pane, restricted Needs Access, explaining; never asked is no problem, and
+    /// Read Only asks first. Shared without access, as the file the menu edits says, whatever the check answers: Needs
+    /// Access, with the submenu kept, offering Off and the way to give access, or why there is none.
     func testContactsPermission() {
-        let shared = RemoteAnswer.known(state(listeners: [(8788, .current)]))
-        let off = RemoteAnswer.known(state(contacts: AppAccess(access: "none", items: .named([])), listeners: [(8788, .current)]))
+        let on = RemoteAnswer.known(state(listeners: [(8788, .current)]))
         let sharedFile = ScopeFileState.file(ScopeFile(calendars: [], folders: [], contacts: true))
+        let offFile = ScopeFileState.file(ScopeFile(calendars: [], folders: []))
         func permissions(_ status: CNAuthorizationStatus) -> Permissions {
             Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted", contacts: status)
         }
         for (status, fix, word) in [(CNAuthorizationStatus.notDetermined, RowAction.askContacts, "Allow Contacts Access…"),
                                     (.denied, .open(.contacts), "Open Privacy Settings…"),
-                                    (.restricted, .open(.contacts), "Open Privacy Settings…")] {
-            // Shared: the row keeps its submenu (no action), Off in it, then the fix.
-            XCTAssertEqual(menuModel(shared, permissions(status)).rows[3],
-                           AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: nil))
-            XCTAssertEqual(menuModel(shared, permissions(status)).rows.prefix(3), menuModel(shared, fine).rows.prefix(3))
+                                    (.restricted, .contactsRestricted, "Restricted on This Mac…")] {
+            // Shared: the row keeps its submenu (no action), from the first opening, before any check has answered.
+            for remote in [on, .checking, .unknown] {
+                XCTAssertEqual(menuModel(remote, permissions(status), scopeFile: sharedFile).rows[3],
+                               AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: nil), "\(status) \(remote)")
+                XCTAssertEqual(menuModel(remote, permissions(status), scopeFile: sharedFile).rows.prefix(3),
+                               menuModel(remote, fine).rows.prefix(3))
+            }
             let source = shareSource(.contacts, permissions(status), nil)
             XCTAssertEqual(source, .ask(fix))
             let menu = shareMenu(.contacts, sharedFile, source)
@@ -614,16 +618,27 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(actions(menu.choices), [.tick(.access(.contacts, .off)), .ask(fix)])
             XCTAssertNil(menu.which)
         }
-        // Off and denied or restricted: Needs Access, a click opens the pane, as for the other apps.
-        for status in [CNAuthorizationStatus.denied, .restricted] {
-            XCTAssertEqual(menuModel(off, permissions(status)).rows[3],
-                           AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: .open(.contacts)))
+        // Off: denied opens the pane, as for the other apps; restricted explains, as there is nothing to open.
+        for (status, fix) in [(CNAuthorizationStatus.denied, RowAction.open(.contacts)), (.restricted, .contactsRestricted)] {
+            XCTAssertEqual(menuModel(on, permissions(status), scopeFile: offFile).rows[3],
+                           AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: fix))
         }
         // Off and never asked: no problem; Read Only asks, and carries the tick to make once access is given.
-        XCTAssertEqual(menuModel(off, permissions(.notDetermined)).rows, menuModel(off, fine).rows)
-        XCTAssertEqual(menuModel(.checking, permissions(.notDetermined)).rows[3].problem, false)
-        XCTAssertEqual(actions(shareMenu(.contacts, .missing, .ask(.askContacts)).choices),
+        XCTAssertEqual(menuModel(on, permissions(.notDetermined), scopeFile: offFile).rows, menuModel(on, fine, scopeFile: offFile).rows)
+        XCTAssertEqual(actions(shareMenu(.contacts, offFile, .ask(.askContacts)).choices),
                        [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly))])
+        // Given access, the row says what the check found, as the others do.
+        XCTAssertEqual(menuModel(on, fine, scopeFile: sharedFile).rows[3].detail, "Read Only")
+    }
+
+    /// Refused: a held Read Only shared nothing; asked from a shared Contacts, it says Contacts stay shared only while
+    /// nothing changed since and the file still shares them.
+    func testContactsRefusedText() {
+        XCTAssertTrue(contactsRefusedText(held: true, unchanged: true, shared: false).hasPrefix("Nothing was shared."))
+        XCTAssertTrue(contactsRefusedText(held: false, unchanged: true, shared: true).hasPrefix("Contacts stay shared"))
+        for (unchanged, shared) in [(false, true), (true, false), (false, false)] {
+            XCTAssertFalse(contactsRefusedText(held: false, unchanged: unchanged, shared: shared).contains("stay shared"))
+        }
     }
 
     /// A Read Only held while the dialog is open stands only if no other Contacts tick came since.
