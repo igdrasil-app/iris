@@ -27,6 +27,10 @@ final class RemoteTests: XCTestCase {
                 XCTAssertEqual(accessWord(.calendars, file), "none")
             }
         }
+        // Contacts: read when shared, none when not; no writes reach them.
+        XCTAssertEqual(accessWord(.contacts, ScopeFile(calendars: nil, folders: nil, lists: nil, writes: true, reminderWrites: true)), "none")
+        XCTAssertEqual(accessWord(.contacts, ScopeFile(calendars: [], folders: [], contacts: true)), "read")
+        XCTAssertEqual(accessWord(.calendars, ScopeFile(calendars: [], folders: [], contacts: true)), "none")
         // Reminder writes do not reach calendars.
         XCTAssertEqual(accessWord(.calendars, ScopeFile(calendars: named, folders: [], lists: named, reminderWrites: true)), "read")
     }
@@ -84,6 +88,20 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(parseProcessArguments([1, 0]))
         // An argument count past the end is not read as arguments.
         XCTAssertNil(parseProcessArguments(withUnsafeBytes(of: Int32(3)) { Array($0) } + bytes("/x/iris") + bytes("iris")))
+    }
+
+    // Contacts in the status come from the file alone: no lookup, so no prompt; "all" or none, never counted.
+    func testContactsStatus() throws {
+        let folder = NSTemporaryDirectory() + "iris-status-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/http-scope"
+        for contacts in [false, true] {
+            try writeScopeFile(ScopeFile(calendars: [], folders: [], contacts: contacts), to: path)
+            let state = try remoteState(scopePath: path, tokenPath: folder + "/no-token")
+            XCTAssertEqual(state.usable, true)
+            XCTAssertEqual(state.contacts, contacts ? AppAccess(access: "read", items: .all) : AppAccess(access: "none", items: .named([])))
+            XCTAssertEqual(state.tools?.contains("contacts"), contacts)
+        }
     }
 
     // The status names what is in scope: no assistant may reach it, over stdio or HTTP.

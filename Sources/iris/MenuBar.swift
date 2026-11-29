@@ -52,7 +52,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     private var scopeFile = ScopeFileState.missing
     private var remembered: SharedBefore = [:]  // what the apps turned off shared before, as last read
     private var listed: [ScopeKind: [ShareItem]] = [:]
-    // One for each app, so a slow one (Notes) holds up only its own submenu.
+    // One for each app with items, so a slow one (Notes) holds up only its own submenu. Contacts has none.
     private lazy var listings = [ScopeKind.calendars, .lists, .folders].map { kind in
         BackgroundCheck(compute: { listShareItems(kind) }) { [weak self] in self?.show(listed: $0, kind) }
     }
@@ -109,7 +109,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     private func showMenu() {
         shown?.show(model())
         let permissions = self.permissions
-        shown?.show(shares: [ScopeKind.calendars, .lists, .folders].map { kind in
+        shown?.show(shares: [ScopeKind.calendars, .lists, .folders, .contacts].map { kind in
             shareMenu(kind, scopeFile, shareSource(kind, permissions, listed[kind]), remembered: remembered[kind])
         }, sharedEvents: sharedEventsEntry(scopeFile))
     }
@@ -392,12 +392,14 @@ private func checkRemote() -> RemoteAnswer {
 }
 
 /// The calendars, reminder lists or note folders, looked up only where that cannot show a permission dialog or
-/// open Notes; nil when they could not be listed.
+/// open Notes; nil when they could not be listed. Contacts are shared whole: there is nothing to list.
 private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
-    let arguments = switch kind {
-    case .calendars: ["calendar", "calendars"]
-    case .lists: ["reminders", "lists"]
-    case .folders: ["notes", "folders"]
+    let arguments: [String]
+    switch kind {
+    case .calendars: arguments = ["calendar", "calendars"]
+    case .lists: arguments = ["reminders", "lists"]
+    case .folders: arguments = ["notes", "folders"]
+    case .contacts: return []
     }
     return (try? listWithoutAsking(arguments)).flatMap { shareItems(kind, $0) }
 }
@@ -509,6 +511,7 @@ enum ShareSource: Equatable {
 
 func shareSource(_ kind: ScopeKind, _ permissions: Permissions, _ listed: [ShareItem]?) -> ShareSource {
     switch kind {
+    case .contacts: return .listed([])
     case .lists where permissions.reminders == .notDetermined: return .ask(.askReminders)
     case .folders where permissions.notes == "not determined": return .ask(.askNotes)
     case .folders where permissions.notes == "unknown (Notes not running)": return .openNotes
@@ -531,7 +534,7 @@ enum ShareEntry: Equatable {
 
 /// A row's submenu: Off, Read Only and, for Calendar and Reminders, Read & Write, one of them ticked; then a line
 /// that says which items, opening `items`: while the app shares something, and while it is off with entries it
-/// shared before remembered, which Read Only may find it cannot share again. A file that cannot be read offers only its
+/// shared before remembered, which Read Only may find it cannot share again. Contacts, shared whole, has no such line. A file that cannot be read offers only its
 /// problem, never a tick that would write over it.
 struct ShareMenu: Equatable {
     let choices: [ShareEntry]
@@ -555,10 +558,10 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
     let writes = switch kind {
     case .calendars: file.writes
     case .lists: file.reminderWrites
-    case .folders: false
+    case .folders, .contacts: false
     }
     // As the system's radio items: choosing the one ticked changes nothing.
-    let levels: [ShareLevel] = kind == .folders ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
+    let levels: [ShareLevel] = kind == .folders || kind == .contacts ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
     let choices = levels.map { level in
         let on = switch level {
         case .off: !shared
@@ -567,10 +570,12 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
         }
         return ShareEntry.choice(level.title, on: on, .tick(.access(kind, level)))
     }
+    if kind == .contacts { return ShareMenu(choices: choices, which: nil, items: []) }
     let noun = switch kind {
     case .calendars: "Calendars"
     case .lists: "Lists"
     case .folders: "Folders"
+    case .contacts: "Contacts"
     }
     var which = entries == nil ? "All \(noun)" : "Some \(noun)"
     var items: [ShareEntry] = [.choice("All \(noun)", on: entries == nil, .tick(.all(kind))), .separator]
@@ -683,6 +688,7 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
         row("Calendar", state?.calendar, problem: calendarFix),
         row("Reminders", state?.reminders, problem: remindersFix),
         row("Notes", state?.notes, problem: permissions.notes == "denied" ? .open(.automation) : nil),
+        row("Contacts", state?.contacts, problem: nil),
     ], offersNotesAccess: permissions.notes == "not determined",
        switchOn: server.phase != .off || outside, switchEnabled: !outside, failure: failure)
 }
@@ -775,7 +781,7 @@ final class MenuItems {
     let rows: [NSMenuItem]
     let notesAccess = NSMenuItem(title: "Allow Notes Access…", action: #selector(MenuActions.chooseRow), keyEquivalent: "")
     let sharedEvents = NSMenuItem(title: sharedEventsTitle, action: nil, keyEquivalent: "")
-    let shares: [NSMenu]       // the rows' submenus, Calendar, Reminders and Notes
+    let shares: [NSMenu]       // the rows' submenus, Calendar, Reminders, Notes and Contacts
     let which: [NSMenuItem]    // in each, the line that opens its items
     let itemMenus: [NSMenu]    // and the items
     private let target: MenuActions
@@ -794,7 +800,7 @@ final class MenuItems {
         notesAccess.representedObject = RowAction.askNotes
         notesAccess.isHidden = true
         sharedEvents.target = target
-        rows = (0..<3).map { _ in
+        rows = (0..<4).map { _ in
             let item = NSMenuItem(title: "", action: #selector(MenuActions.chooseRow), keyEquivalent: "")
             item.target = target
             return item
@@ -804,8 +810,8 @@ final class MenuItems {
             menu.autoenablesItems = false
             return menu
         }
-        shares = (0..<3).map { _ in menu() }
-        itemMenus = (0..<3).map { _ in menu() }
+        shares = (0..<4).map { _ in menu() }
+        itemMenus = (0..<4).map { _ in menu() }
         which = itemMenus.map { items in
             let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
             item.submenu = items

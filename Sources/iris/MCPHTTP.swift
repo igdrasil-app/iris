@@ -5,7 +5,7 @@ import Network
 /// reminder writes (`httpReminderWriteToolNames`) when the scope file turns them on. Allowlists, so a tool
 /// added to iris later stays off HTTP until it is named in one.
 let httpToolNames = ["calendars", "events", "note_folders", "notes", "search_notes", "show_note",
-                     "reminder_lists", "reminders"]
+                     "reminder_lists", "reminders", "contacts", "show_contact"]
 
 let defaultHTTPPort = 8765
 let defaultTokenFile = "~/Library/Application Support/Iris/http-token"
@@ -13,11 +13,13 @@ let defaultTokenFile = "~/Library/Application Support/Iris/http-token"
 /// The tools a server with this scope offers, each limited to it. The reminder tools, reads and writes, only
 /// when the scope names lists or says "all": a calendar or folder tool stays with none allowed and answers
 /// empty, but a scope file written before reminders came to HTTP has no lists, and offers what it did then.
+/// The contacts tools, reads, only when the scope shares contacts.
 func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
     let names = httpToolNames + (scope.writes ? httpWriteToolNames : [])
         + (scope.reminderWrites ? httpReminderWriteToolNames : [])
     return try tools
-        .filter { names.contains($0.name) && !($0.scope == .lists && scope.lists?.isEmpty == true) }
+        .filter { names.contains($0.name) && !($0.scope == .lists && scope.lists?.isEmpty == true)
+            && !($0.scope == .contacts && !scope.contacts) }
         .map { try $0.limited(to: scope) }
 }
 
@@ -25,7 +27,8 @@ func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
 /// or list of the scope.
 private func scopeNote(_ offering: [Tool]) -> String {
     let kinds = offering.contains { $0.scope == .lists } ? "calendars, note folders and reminder lists" : "calendars and note folders"
-    return " Only the \(kinds) its owner chose are available here; any other does not exist for this endpoint."
+    let contacts = offering.contains { $0.scope == .contacts } ? " Contacts are read only, and every contact is available." : ""
+    return " Only the \(kinds) its owner chose are available here; any other does not exist for this endpoint." + contacts
 }
 
 private func readOnlyNote(_ offering: [Tool]) -> String {
@@ -121,14 +124,8 @@ func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String
     }
     writes?.seed()
     writes?.turn.signal()
-    // How many calendars, folders and lists are in scope, never which.
-    let ready: [String: Any] = ["address": "127.0.0.1", "port": port, "tools": server.offering.map(\.name),
-                                "calendars": scope.calendars.map { $0.count as Any } ?? "all",
-                                "folders": scope.folders.map { $0.count as Any } ?? "all",
-                                "lists": scope.lists.map { $0.count as Any } ?? "all",
-                                "writes": scope.writes, "sharedEvents": scope.sharedEvents,
-                                "reminderWrites": scope.reminderWrites]
-    if let line = try? JSONSerialization.data(withJSONObject: ready, options: [.sortedKeys]) {
+    if let line = try? JSONSerialization.data(withJSONObject: readyLine(port: port, offering: server.offering, scope),
+                                              options: [.sortedKeys]) {
         try? FileHandle.standardOutput.write(contentsOf: line + Data("\n".utf8))
     }
 
@@ -140,6 +137,17 @@ func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String
     _ = writes?.replies.wait(timeout: .now() + .seconds(replyWait))
     signals.forEach { $0.cancel() }
     if let failure = failureLock.withLock({ listenerFailure }) { throw IrisError(failure) }
+}
+
+/// What the ready line says: how many calendars, folders and lists are in scope, never which; contacts "all" or
+/// none ([]).
+func readyLine(port: Int, offering: [Tool], _ scope: HTTPScope) -> [String: Any] {
+    ["address": "127.0.0.1", "port": port, "tools": offering.map(\.name),
+     "calendars": scope.calendars.map { $0.count as Any } ?? "all",
+     "folders": scope.folders.map { $0.count as Any } ?? "all",
+     "lists": scope.lists.map { $0.count as Any } ?? "all",
+     "contacts": scope.contacts ? "all" as Any : [String](),
+     "writes": scope.writes, "sharedEvents": scope.sharedEvents, "reminderWrites": scope.reminderWrites]
 }
 
 /// The token, read once.

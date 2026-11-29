@@ -25,7 +25,7 @@ struct RemoteStatus: ParsableCommand {
 
             scopeFile: path, the file read (--scope-file, or the default a server uses); modified, when it was last changed, null when it cannot be read; usable, true when a server started now with it would start, false when it would stop, null when that cannot be told without asking for a permission; problem, why, in the words a server would stop with, or why it was not checked; else null.
 
-            calendar, notes, reminders: what the scope file allows in each app, null when the file cannot be read as a scope file. access is none, read, or read and write. calendars, folders or lists is "all", or the names of those in scope as they are called now (an entry written as an id shows the current name), null when they could not be looked up; count is how many, null for "all". A file without lists allows no reminders. Calendar also has eventsWithOtherPeople: whether events that have anyone but you on them can be changed and deleted ("sharedEvents": true). With "writes": true and calendars [], calendar access is none, though the write tools are still offered and find nothing.
+            calendar, notes, reminders, contacts: what the scope file allows in each app, null when the file cannot be read as a scope file. access is none, read, or read and write. calendars, folders or lists is "all", or the names of those in scope as they are called now (an entry written as an id shows the current name), null when they could not be looked up; count is how many, null for "all". A file without lists allows no reminders. Contacts are shared whole: access read with contacts "all", or none with contacts [] and count 0, without looking anything up, so Contacts access is not checked here. Calendar also has eventsWithOtherPeople: whether events that have anyone but you on them can be changed and deleted ("sharedEvents": true). With "writes": true and calendars [], calendar access is none, though the write tools are still offered and find nothing.
 
             writesPerHour: null when no write is on; else limit, the write calls allowed in any rolling hour, and counts, which writes share it.
 
@@ -79,6 +79,7 @@ struct RemoteState {
     let calendar: AppAccess?
     let notes: AppAccess?
     let reminders: AppAccess?
+    let contacts: AppAccess?
     let eventsWithOtherPeople: Bool
     let writesCounted: String?
     let tools: [String]?
@@ -132,6 +133,8 @@ func remoteState(scopePath: String, tokenPath: String) throws -> RemoteState {
         calendar: calendar,
         notes: file.map { appAccess(.folders, $0, $0.folders, pinned.map { $0.folders }) },
         reminders: file.map { appAccess(.lists, $0, $0.lists, pinned.map { $0.lists }) },
+        // Nothing to look up: "all" or none.
+        contacts: file.map { appAccess(.contacts, $0, $0[.contacts], nil) },
         eventsWithOtherPeople: calendar?.access == "read and write" && file?.sharedEvents == true,
         writesCounted: file.flatMap(writesCounted),
         tools: try pinned.map { try httpOffering($0.http).map(\.name) },
@@ -152,6 +155,7 @@ private func statusJSON(_ state: RemoteState) -> [String: Any] {
         }),
         "notes": orNull(state.notes.map { appEntry("folders", $0) }),
         "reminders": orNull(state.reminders.map { appEntry("lists", $0) }),
+        "contacts": orNull(state.contacts.map { appEntry("contacts", $0) }),
         "writesPerHour": orNull(state.writesCounted.map { ["limit": writesPerHour, "counts": $0] }),
         "tools": orNull(state.tools),
         "tokenFile": ["path": state.tokenPath, "exists": state.tokenExists,
@@ -171,6 +175,7 @@ func accessWord(_ kind: ScopeKind, _ file: ScopeFile) -> String {
     case .calendars: file.calendars?.isEmpty == true ? "none" : file.writes ? "read and write" : "read"
     case .folders: file.folders?.isEmpty == true ? "none" : "read"
     case .lists: file.lists?.isEmpty == true ? "none" : file.reminderWrites ? "read and write" : "read"
+    case .contacts: file.contacts ? "read" : "none"
     }
 }
 

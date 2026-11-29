@@ -75,6 +75,27 @@ final class ScopeTests: XCTestCase {
         for (name, text) in refused { XCTAssertThrowsError(try parse(text), name) }
     }
 
+    func testScopeFileContacts() throws {
+        // No contacts key is none; "all" every contact; [] none. Nothing in between.
+        XCTAssertFalse(try parse(#"{"calendars": [], "folders": []}"#).contacts)
+        XCTAssertFalse(try parse(#"{"calendars": [], "folders": [], "contacts": []}"#).contacts)
+        XCTAssertEqual(try parse(#"{"calendars": [], "folders": [], "contacts": "all"}"#),
+                       ScopeFile(calendars: [], folders: [], contacts: true))
+        let refused = [
+            "a list with entries": #"{"calendars": [], "folders": [], "contacts": ["x"]}"#,
+            "another string": #"{"calendars": [], "folders": [], "contacts": "some"}"#,
+            "ALL": #"{"calendars": [], "folders": [], "contacts": "ALL"}"#,
+            "true": #"{"calendars": [], "folders": [], "contacts": true}"#,
+            "null": #"{"calendars": [], "folders": [], "contacts": null}"#,
+            "an object": #"{"calendars": [], "folders": [], "contacts": {}}"#,
+            "Contacts": #"{"calendars": [], "folders": [], "Contacts": "all"}"#,
+        ]
+        for (name, text) in refused { XCTAssertThrowsError(try parse(text), name) }
+        XCTAssertThrowsError(try parse(#"{"calendars": [], "folders": [], "contacts": ["x"]}"#)) { error in
+            XCTAssertEqual("\(error)", #"contacts must be "all" or [], since contacts are shared whole or not at all"#)
+        }
+    }
+
     func testScopeFileReminderWrites() throws {
         // Off unless the file says true; "writes" does not turn them on.
         XCTAssertFalse(try parse(#"{"calendars": [], "folders": [], "lists": ["Errands"]}"#).reminderWrites)
@@ -101,17 +122,26 @@ final class ScopeTests: XCTestCase {
         for lists: Set<String>? in [nil, [], ["l1"]] {
             for writes in [false, true] {
                 for reminderWrites in [false, true] {
-                    let scope = HTTPScope(calendars: nil, folders: nil, lists: lists, writes: writes, reminderWrites: reminderWrites)
-                    let names = try httpOffering(scope).map(\.name)
-                    // Calendar writes only with writes, reminder writes only with reminderWrites, and no reminder
-                    // tool without lists: no lists offers what a server offered before reminders came to HTTP.
-                    let hasLists = lists != []
-                    let expected = reads + (writes ? httpWriteToolNames : []) + (hasLists ? ["reminder_lists", "reminders"] : [])
-                        + (hasLists && reminderWrites ? httpReminderWriteToolNames : [])
-                    XCTAssertEqual(Set(names), Set(expected), "\(String(describing: lists)) \(writes) \(reminderWrites)")
-                    XCTAssertEqual(names.count, expected.count)
+                    for contacts in [false, true] {
+                        let scope = HTTPScope(calendars: nil, folders: nil, lists: lists, writes: writes, reminderWrites: reminderWrites,
+                                              contacts: contacts)
+                        let names = try httpOffering(scope).map(\.name)
+                        // Calendar writes only with writes, reminder writes only with reminderWrites, and no reminder
+                        // tool without lists: no lists offers what a server offered before reminders came to HTTP.
+                        // The contacts tools only with contacts, whatever else is on.
+                        let hasLists = lists != []
+                        let expected = reads + (writes ? httpWriteToolNames : []) + (hasLists ? ["reminder_lists", "reminders"] : [])
+                            + (hasLists && reminderWrites ? httpReminderWriteToolNames : []) + (contacts ? ["contacts", "show_contact"] : [])
+                        XCTAssertEqual(Set(names), Set(expected), "\(String(describing: lists)) \(writes) \(reminderWrites) \(contacts)")
+                        XCTAssertEqual(names.count, expected.count)
+                    }
                 }
             }
+        }
+        // Contacts are reads: never through the write guards, never counted.
+        for name in ["contacts", "show_contact"] {
+            XCTAssertTrue(httpToolNames.contains(name), name)
+            XCTAssertFalse(isHTTPWrite(name), name)
         }
     }
 
@@ -158,7 +188,7 @@ final class ScopeTests: XCTestCase {
         }
         // No other tool that can be offered over HTTP gets it.
         for tool in tools where tool.name != "delete_reminder" && tool.scope != nil {
-            XCTAssertFalse(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil)).command.contains("--not-repeating"),
+            XCTAssertFalse(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil, contacts: true)).command.contains("--not-repeating"),
                            tool.name)
         }
     }
@@ -283,8 +313,24 @@ final class ScopeTests: XCTestCase {
         }
     }
 
+    func testReadyLine() throws {
+        for contacts in [false, true] {
+            let scope = HTTPScope(calendars: ["c1"], folders: nil, contacts: contacts)
+            let line = readyLine(port: 8765, offering: try httpOffering(scope), scope)
+            XCTAssertEqual(Set(line.keys), ["address", "port", "tools", "calendars", "folders", "lists", "contacts", "writes",
+                                            "sharedEvents", "reminderWrites"])
+            if contacts {
+                XCTAssertEqual(line["contacts"] as? String, "all")
+            } else {
+                XCTAssertEqual(line["contacts"] as? [String], [])
+            }
+            XCTAssertEqual((line["tools"] as? [String])?.contains("show_contact"), contacts)
+            XCTAssertEqual(line["calendars"] as? Int, 1)
+        }
+    }
+
     func testLimitedTool() throws {
-        let scope = HTTPScope(calendars: ["c2", "c1"], folders: nil)
+        let scope = HTTPScope(calendars: ["c2", "c1"], folders: nil, contacts: true)
         let events = try XCTUnwrap(tools.first { $0.name == "events" })
         XCTAssertEqual(try events.limited(to: scope).command, ["calendar", "events", "--allowed-calendars", #"["c1","c2"]"#])
         XCTAssertEqual(try events.limited(to: HTTPScope(calendars: [], folders: nil)).command,
@@ -294,6 +340,13 @@ final class ScopeTests: XCTestCase {
         // A tool whose command takes no scope option is refused, even when the scope says all.
         let unscoped = Tool(name: "unscoped", description: "", command: ["calendar", "add"], scope: nil, parameters: [])
         XCTAssertThrowsError(try unscoped.limited(to: HTTPScope(calendars: nil, folders: nil)))
+        // Contacts are shared whole: no ids after the command; and never offered while not shared.
+        for name in ["contacts", "show_contact"] {
+            let tool = try XCTUnwrap(tools.first { $0.name == name })
+            XCTAssertEqual(try tool.limited(to: scope).command, tool.command, name)
+            XCTAssertThrowsError(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil, writes: true,
+                                                                reminderWrites: true)), name)
+        }
         // Every tool offered over HTTP can be limited.
         for name in httpToolNames + httpWriteToolNames + httpReminderWriteToolNames {
             let tool = try XCTUnwrap(tools.first { $0.name == name })
@@ -567,6 +620,43 @@ final class ScopeTests: XCTestCase {
     /// Off remembers what an app shared, and turning it on shares that again, worked out here by hand: "all", ids, names
     /// as they read now, without what was deleted or cannot be told apart since; nothing ever remembered is everything,
     /// and a selection of which nothing is left stays off, never everything.
+    /// Contacts are shared whole: Off and Read Only, nothing remembered, and every other tick changes nothing.
+    func testContactsTicks() throws {
+        let off = ScopeFile(calendars: ["c1"], folders: nil, lists: ["l1"], writes: true, reminderWrites: true)
+        var on = off
+        on.contacts = true
+        for remembered: SharedBefore in [[:], unreadableSharedBefore, [.calendars: .entries(["c1"])]] {
+            let turnedOn = applying(.access(.contacts, .readOnly), to: off, items: [], remembered: remembered)
+            XCTAssertEqual(turnedOn.file, on)
+            XCTAssertNil(turnedOn.remembered[.contacts])
+            XCTAssertEqual(try checkedApplying(.access(.contacts, .readOnly), to: off, items: [], remembered: remembered).file, on)
+            let turnedOff = applying(.access(.contacts, .off), to: on, items: [], remembered: remembered)
+            XCTAssertEqual(turnedOff.file, off)
+            XCTAssertNil(turnedOff.remembered[.contacts])
+            XCTAssertFalse(ScopeTick.access(.contacts, .readOnly).needsListing(off, remembered))
+        }
+        for tick in [ScopeTick.access(.contacts, .readWrite), .all(.contacts), .item(.contacts, "x", true), .remove(.contacts, "x")] {
+            XCTAssertEqual(applying(tick, to: off, items: []).file, off, "\(tick)")
+            XCTAssertEqual(applying(tick, to: on, items: []).file, on, "\(tick)")
+            XCTAssertFalse(tick.needsListing(off, [:]), "\(tick)")
+        }
+        // Read & Write is no choice for Contacts: nothing changes, and nothing is refused as if something were remembered.
+        XCTAssertEqual(try checkedApplying(.access(.contacts, .readWrite), to: off, items: [], remembered: unreadableSharedBefore).file, off)
+        // Another app's tick leaves Contacts as it was.
+        XCTAssertTrue(applying(.access(.calendars, .off), to: on, items: named).file.contacts)
+
+        // On disk, through the lock, with nothing listed: written, and Off leaves no key and no memory of it.
+        let folder = NSTemporaryDirectory() + "iris-contacts-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/http-scope"
+        XCTAssertTrue(try changeScopeFile(path, .access(.contacts, .readOnly), items: nil).written)
+        XCTAssertEqual(try readScopeFile(path), ScopeFile(calendars: [], folders: [], contacts: true))
+        XCTAssertTrue(try changeScopeFile(path, .access(.contacts, .off), items: nil).written)
+        XCTAssertEqual(try readScopeFile(path), ScopeFile(calendars: [], folders: []))
+        XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("contacts"))
+        XCTAssertNil(loadSharedBefore(sharedBeforePath(path))?[.contacts])
+    }
+
     func testOffAndOnAgain() throws {
         func turn(_ level: ShareLevel, _ file: ScopeFile, _ remembered: SharedBefore = [:], items: [Named]? = nil) -> (file: ScopeFile, remembered: SharedBefore) {
             applying(.access(.calendars, level), to: file, items: items ?? named, remembered: remembered)
@@ -727,8 +817,11 @@ final class ScopeTests: XCTestCase {
     func testEncodedFileReadsBack() throws {
         let files = [ScopeFile(calendars: [], folders: []), ScopeFile(calendars: nil, folders: nil, lists: nil),
                      ScopeFile(calendars: ["c1", "x/y \"quoted\""], folders: ["f/1"], lists: ["l1"], writes: true,
-                               sharedEvents: true, reminderWrites: true)]
+                               sharedEvents: true, reminderWrites: true, contacts: true)]
         for file in files { XCTAssertEqual(try parseScopeFile(encodeScopeFile(file)), file) }
+        // Contacts shared is written as "all"; not shared, as no key.
+        XCTAssertTrue(String(decoding: encodeScopeFile(ScopeFile(calendars: [], folders: [], contacts: true)), as: UTF8.self)
+            .contains(#""contacts" : "all""#))
         XCTAssertEqual(String(decoding: encodeScopeFile(ScopeFile(calendars: ["c1"], folders: nil, writes: true)), as: UTF8.self), """
             {
               "calendars" : [
