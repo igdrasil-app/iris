@@ -603,7 +603,7 @@ final class MenuTests: XCTestCase {
         }
         for (status, fix, word) in [(CNAuthorizationStatus.notDetermined, RowAction.askContacts, "Allow Contacts Access…"),
                                     (.denied, .open(.contacts), "Open Privacy Settings…"),
-                                    (.restricted, .contactsRestricted, "Restricted on This Mac…")] {
+                                    (.restricted, .contactsRestricted(shared: true), "Restricted on This Mac…")] {
             // Shared: the row keeps its submenu (no action), from the first opening, before any check has answered.
             for remote in [on, .checking, .unknown] {
                 XCTAssertEqual(menuModel(remote, permissions(status), scopeFile: sharedFile).rows[3],
@@ -619,7 +619,7 @@ final class MenuTests: XCTestCase {
             XCTAssertNil(menu.which)
         }
         // Off: denied opens the pane, as for the other apps; restricted explains, as there is nothing to open.
-        for (status, fix) in [(CNAuthorizationStatus.denied, RowAction.open(.contacts)), (.restricted, .contactsRestricted)] {
+        for (status, fix) in [(CNAuthorizationStatus.denied, RowAction.open(.contacts)), (.restricted, .contactsRestricted(shared: false))] {
             XCTAssertEqual(menuModel(on, permissions(status), scopeFile: offFile).rows[3],
                            AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: fix))
         }

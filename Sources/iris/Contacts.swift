@@ -286,6 +286,7 @@ func contactsPermission() -> String {
 
 let contactsNotAsked = "Iris has not been given Contacts access yet; open the Iris menu on the Mac and, under Contacts, choose Read Only or Allow Contacts Access…"
 private let contactsDenied = "contacts access denied; allow Iris under System Settings › Privacy & Security › Contacts"
+private let contactsRestricted = "contacts access is restricted by this Mac's administrator, so Iris cannot read contacts"
 
 /// Why a command cannot read contacts before it asks anything: denied, or never asked while it may not ask. nil
 /// when it may go on: access given, or never asked and it may ask.
@@ -293,6 +294,7 @@ func contactsRefusal(_ status: CNAuthorizationStatus, neverAsk: Bool) -> String?
     switch status {
     case .authorized: nil
     case .notDetermined: neverAsk ? contactsNotAsked : nil
+    case .restricted: contactsRestricted
     default: contactsDenied
     }
 }

@@ -59,6 +59,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     }
     private var timer: Timer?
     private var contactsTicks = TickCount()
+    private var askingContacts = false  // one Contacts permission dialog at a time
 
     override init() {
         super.init()
@@ -231,8 +232,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         case .askNotes: allowNotesAccess()
         case .askReminders: allowRemindersAccess()
         case .askContacts: allowContactsAccess(then: nil)
-        case .contactsRestricted:
-            showProblem("Contacts access is restricted", contactsRestrictedText)
+        case .contactsRestricted(let shared):
+            showProblem("Contacts access is restricted", contactsRestrictedText(shared: shared))
         case .open(let pane): NSWorkspace.shared.open(pane.url)
         }
     }
@@ -329,9 +330,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     /// is written, and the row says Needs Access.
     /// A tick held while the dialog is open is dropped when another Contacts tick was made meanwhile.
     private func allowContactsAccess(then tick: ScopeTick?) {
+        guard !askingContacts else { return }
+        askingContacts = true
         NSApp.activate()
         let held = contactsTicks.count
         Task {
+            defer { askingContacts = false }
             let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
                 if let tick, contactsTicks.stands(held) { change(tick) }
             }
@@ -444,8 +448,11 @@ func contactsRefusedText(held: Bool, unchanged: Bool, shared: Bool) -> String {
         + "choose Off in the Contacts menu."
 }
 
-let contactsRestrictedText = "Contacts access is restricted by this Mac's administrator, so Iris cannot read contacts. "
-    + "Choose Off in the Contacts menu to stop sharing them."
+/// Off is named only while contacts are shared: then the Contacts menu offers it.
+func contactsRestrictedText(shared: Bool) -> String {
+    "Contacts access is restricted by this Mac's administrator, so Iris cannot read contacts."
+        + (shared ? " Choose Off in the Contacts menu to stop sharing them." : "")
+}
 
 /// How many ticks of one app were made, so one held back (behind a permission dialog) can tell whether another came
 /// after it.
@@ -531,7 +538,7 @@ enum RowAction: Equatable {
     case askNotes
     case askReminders
     case askContacts
-    case contactsRestricted  // explains, in an alert: nothing to open or ask
+    case contactsRestricted(shared: Bool)  // explains, in an alert: nothing to open or ask
     case open(SettingsPane)
 }
 
@@ -582,7 +589,7 @@ func shareSource(_ kind: ScopeKind, _ permissions: Permissions, _ listed: [Share
         switch permissions.contacts {
         case .authorized: return .listed([])
         case .notDetermined: return .ask(.askContacts)
-        case .restricted: return .ask(.contactsRestricted)
+        case .restricted: return .ask(.contactsRestricted(shared: true))
         default: return .ask(.open(.contacts))
         }
     case .lists where permissions.reminders == .notDetermined: return .ask(.askReminders)
@@ -777,7 +784,7 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
     let contactsShared = if case .file(let file) = scopeFile { file.contacts } else { false }
     let contactsFix: RowAction? = switch permissions.contacts {
     case .authorized, .notDetermined: nil
-    case .restricted: contactsShared ? nil : .contactsRestricted
+    case .restricted: contactsShared ? nil : .contactsRestricted(shared: false)
     default: contactsShared ? nil : .open(.contacts)
     }
     // With no server of its own running, any other running is what the menu shows, a failure to start included.
