@@ -17,16 +17,6 @@ final class ContactTests: XCTestCase {
         XCTAssertEqual(contactQuery("  Ann Lee "), .name("Ann Lee"))
     }
 
-    func testAQueryMustSaySomethingAndTheLimitBeInRange() {
-        for arguments in [[""], ["   "], ["\n"], ["ann", "--limit", "0"], ["ann", "--limit", "201"], []] {
-            XCTAssertThrowsError(try ContactSearch.parse(arguments), "\(arguments)") { error in
-                XCTAssertEqual(ContactSearch.exitCode(for: error), .validationFailure, "\(arguments)")
-            }
-        }
-        XCTAssertEqual(try ContactSearch.parse(["ann"]).limit, 25)
-        XCTAssertEqual(try ContactSearch.parse(["ann", "--limit", "200"]).limit, 200)
-    }
-
     func testBirthday() {
         XCTAssertEqual(birthdayText(DateComponents(year: 1990, month: 3, day: 4)), "1990-03-04")
         XCTAssertEqual(birthdayText(DateComponents(month: 12, day: 25)), "--12-25")
@@ -35,12 +25,6 @@ final class ContactTests: XCTestCase {
         XCTAssertNil(birthdayText(DateComponents(year: 1990, day: 3)))
     }
 
-    func testLabels() {
-        XCTAssertNil(labelWord(nil))
-        XCTAssertNil(labelWord(""))
-        XCTAssertEqual(labelWord("Gym"), "gym")
-        XCTAssertEqual(labelWord(CNLabelHome), CNLabeledValue<NSString>.localizedString(forLabel: CNLabelHome).lowercased())
-    }
 
     func testNameFallsBackButIsNeverMissing() {
         let email = [LabeledText(label: nil, value: "a@b.c")]

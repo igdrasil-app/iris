@@ -84,7 +84,7 @@ struct ContactShow: AsyncParsableCommand {
         let contact: CNContact
         do {
             contact = try store.unifiedContact(withIdentifier: id, keysToFetch: contactShowKeys)
-        } catch let error as CNError where error.code == .recordDoesNotExist {
+        } catch let error as CNError where error.code == .recordDoesNotExist || error.code == .recordIdentifierInvalid {
             throw IrisError("no contact with id \(id); see `iris contacts search`")
         }
         try emit(try ContactDetail(contact))
@@ -285,9 +285,7 @@ func grantedContactStore() async throws -> CNContactStore {
             if try await promptAccess("Contacts", within: Double(accessPromptSeconds), { try await store.requestAccess(for: .contacts) }) {
                 return store
             }
-        } catch let error as IrisError {
-            throw error
-        } catch {
+        } catch let error as CNError where error.code == .authorizationDenied {
             // A denial can arrive as an error instead of false.
         }
     default:

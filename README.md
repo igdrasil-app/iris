@@ -35,7 +35,7 @@ Iris reads your calendars, notes, reminders and contacts on this Mac and never u
 ## Use
 
     iris --help
-    iris status                                                     # Calendar, Notes and Reminders permission state, never prompts
+    iris status                                                     # Calendar, Notes, Reminders and Contacts permission state, never prompts
     iris doctor                                                     # version, path, permission state, newer release if any
     iris calendar calendars                                         # id, title, writable, source
     iris calendar events                                            # next 7 days, every calendar

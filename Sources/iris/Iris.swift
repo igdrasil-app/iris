@@ -20,13 +20,14 @@ struct Iris: AsyncParsableCommand {
 }
 
 struct Status: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Show the Calendar, Notes and Reminders permission state. Never prompts.")
+    static let configuration = CommandConfiguration(abstract: "Show the Calendar, Notes, Reminders and Contacts permission state. Never prompts.")
 
     func run() throws {
         try emit(StatusInfo(responsible: responsibleDescription(),
                             calendars: describe(EKEventStore.authorizationStatus(for: .event)),
                             notes: notesPermission(),
-                            reminders: describe(EKEventStore.authorizationStatus(for: .reminder))))
+                            reminders: describe(EKEventStore.authorizationStatus(for: .reminder)),
+                            contacts: contactsPermission()))
     }
 }
 
@@ -35,6 +36,7 @@ struct StatusInfo: Encodable {
     let calendars: String
     let notes: String
     let reminders: String
+    let contacts: String
 }
 
 func describe(_ status: EKAuthorizationStatus) -> String {
