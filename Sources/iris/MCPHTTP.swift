@@ -13,7 +13,7 @@ let defaultTokenFile = "~/Library/Application Support/Iris/http-token"
 /// The tools a server with this scope offers, each limited to it. The reminder tools, reads and writes, only
 /// when the scope names lists or says "all": a calendar or folder tool stays with none allowed and answers
 /// empty, but a scope file written before reminders came to HTTP has no lists, and offers what it did then.
-/// The contacts tools, reads, only when the scope shares contacts.
+/// The contacts tools, reads, only when the scope shares contacts. write_budget with either kind of write on.
 func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
     let names = httpToolNames + (scope.writes ? httpWriteToolNames : [])
         + (scope.reminderWrites ? httpReminderWriteToolNames : [])
@@ -21,6 +21,7 @@ func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
         .filter { names.contains($0.name) && !($0.scope == .lists && scope.lists?.isEmpty == true)
             && !($0.scope == .contacts && !scope.contacts) }
         .map { try $0.limited(to: scope) }
+        + (scope.writes || scope.reminderWrites ? [writeBudgetTool] : [])
 }
 
 /// `respond` does not narrow the instructions; over HTTP these sentences do. They name no calendar, folder
@@ -56,6 +57,9 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
             + "on the Mac, or complete its occurrences one at a time. A series that has ended, its last occurrence "
             + "completed, has nothing left to lose and can be deleted."
     }
+    note += " Every write call's result ends with one more text part, JSON with writesLeft (the write calls this "
+        + "endpoint allows now), writesPerHour and writesResetAt (when all are free again, null when none is used); "
+        + "write_budget gives the same without using one. Check it before a bulk change, and leave room to undo it."
     let readOnly = if !scope.writes {
         "Calendar events and notes are"
     } else if !scope.reminderWrites && offering.contains(where: { $0.scope == .lists }) {

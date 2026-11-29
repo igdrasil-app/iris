@@ -85,6 +85,8 @@ final class MCPHTTPWritesTests: XCTestCase {
         }
         let limited = try guarding.call(try tool("add_event"), [:], never, marks: &marks)
         XCTAssertTrue(recordedText(limited).text.contains("limit of \(writesPerHour)"))
+        XCTAssertNotNil(recordedText(limited).text.range(of: #"about 60 minutes, at \d\d:\d\d\."#, options: .regularExpression))
+        XCTAssertTrue(recordedText(limited).text.contains("\"writesLeft\":0"))
         XCTAssertEqual(marks, ["span-refused", "write-limit"])
     }
 
@@ -162,6 +164,52 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertNil(minutesUntilNextWrite(full, now: 1000 + 3600))
         // The write that has to age out is the 20th newest, not the oldest.
         XCTAssertEqual(minutesUntilNextWrite([0] + full, now: 1000), 60)
+    }
+
+    func testWriteBudget() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        // None counted: all left, no reset time.
+        XCTAssertEqual(writeBudget([], now: 1000, wallNow: wall), WriteBudget(left: 20, perHour: 20, resetAt: nil))
+        // Only the last window counts; all are free again a window after the newest, on the wall clock.
+        XCTAssertEqual(writeBudget([0, 500, 900], now: 4000, wallNow: wall),
+                       WriteBudget(left: 18, perHour: 20, resetAt: wall.addingTimeInterval(900 + 3600 - 4000)))
+        // A full hour: none left, never below 0.
+        let full = (0..<25).map { 1000 + Double($0) }
+        XCTAssertEqual(writeBudget(full, now: 1100, wallNow: wall),
+                       WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(1024 + 3600 - 1100)))
+        XCTAssertEqual(writeBudget(full, now: 1024 + 3600, wallNow: wall).resetAt, nil)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(writeBudget([], now: 0, wallNow: wall).json.utf8))
+            as? [String: Any])
+        XCTAssertEqual(json["writesLeft"] as? Int, 20)
+        XCTAssertTrue(json["writesResetAt"] is NSNull)
+    }
+
+    func testEveryWriteResultEndsWithTheBudget() throws {
+        let (guarding, folder) = try guarded()
+        var marks: [String] = []
+        func budget(_ result: [String: Any]) throws -> [String: Any] {
+            let parts = try XCTUnwrap(result["content"] as? [[String: Any]])
+            XCTAssertEqual(parts.count, 2)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data((parts[1]["text"] as? String ?? "").utf8)) as? [String: Any])
+        }
+        let added = try guarding.call(try tool("add_event"), [:], { ToolCall(result: toolResult("{\"id\":\"e1\"}"), started: true) },
+                                      marks: &marks)
+        XCTAssertEqual((added["content"] as? [[String: Any]])?.first?["text"] as? String, "{\"id\":\"e1\"}")
+        XCTAssertEqual(try budget(added)["writesLeft"] as? Int, writesPerHour - 1)
+        XCTAssertTrue(try budget(added)["writesResetAt"] is String)
+        // The record keeps the result without it.
+        let record = try String(contentsOf: folder.appendingPathComponent("http-writes.log"), encoding: .utf8)
+        XCTAssertFalse(record.contains("writesLeft"))
+        // A refusal carries it too; write_budget reads it without counting.
+        let refused = try guarding.call(try tool("delete_event"), ["id": "e1", "span": "future"], { ToolCall(result: [:]) },
+                                        marks: &marks)
+        XCTAssertEqual(try budget(refused)["writesLeft"] as? Int, writesPerHour - 1)
+        let read = try guarding.call(writeBudgetTool, [:], { XCTFail("a command ran"); return ToolCall(result: [:]) }, marks: &marks)
+        XCTAssertEqual((read["content"] as? [[String: Any]])?.count, 1)
+        XCTAssertNil(read["isError"])
+        XCTAssertEqual(try counted(folder), 1)
+        XCTAssertEqual(guarding.budget().left, writesPerHour - 1)
+        XCTAssertEqual(try guarding.call(writeBudgetTool, ["x": 1], { ToolCall(result: [:]) }, marks: &marks)["isError"] as? Bool, true)
     }
 
     func testRecordedText() {
