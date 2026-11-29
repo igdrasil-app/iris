@@ -230,7 +230,7 @@ final class MCPHTTPWritesTests: XCTestCase {
     }
 
     // Every JSON-RPC error answering a write call gets the budget as its data, as the HTTP server sends it.
-    func testWriteErrorsCarryTheBudget() throws {
+    func testWithBudgetAddsTheBudgetToWriteErrors() throws {
         let (guarding, folder) = try guarded()
         let offering = [try tool("add_event")]
         func asked(_ arguments: String, _ run: @escaping () throws -> ToolCall) -> [String: Any] {
@@ -254,7 +254,11 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual((stopping["error"] as? [String: Any])?["message"] as? String, "the server is stopping")
         XCTAssertEqual(data(stopping)?["writesLeft"] as? Int, writesPerHour - 1)
         XCTAssertEqual(try counted(folder), 1)
-        // Data already there is kept; a result, or no budget yet, is left as it is.
+        // Data already there: an object keeps its keys and gains the budget's; anything else is left as it is.
+        let version: [String: Any] = ["error": ["code": -32022, "message": "m", "data": ["supported": ["x"], "requested": "y"]]]
+        let merged = try XCTUnwrap(data(withBudget(version, guarding.budget())))
+        XCTAssertEqual(merged["requested"] as? String, "y")
+        XCTAssertEqual(merged["writesLeft"] as? Int, writesPerHour - 1)
         let kept: [String: Any] = ["error": ["code": 1, "message": "m", "data": "x"]]
         XCTAssertEqual(withBudget(kept, guarding.budget()) as NSDictionary, kept as NSDictionary)
         let result: [String: Any] = ["result": ["content": []]]

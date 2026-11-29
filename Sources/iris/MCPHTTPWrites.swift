@@ -16,11 +16,18 @@ func isHTTPWrite(_ name: String) -> Bool {
     !httpToolNames.contains(name) && name != writeBudgetTool.name
 }
 
+/// ISO 8601 in the zone this Mac is in now: a server runs for days, and `iso` keeps the zone it first saw.
+func zonedISO(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.timeZone = .autoupdatingCurrent
+    return formatter.string(from: date)
+}
+
 /// The one tool that is not a command: offered over HTTP with writes or reminder writes on, and answered by
 /// the server from the guard's count. Not in `tools`, so never offered over stdio.
 let writeBudgetTool = Tool(
     name: "write_budget",
-    description: "How many write calls this endpoint allows now, out of writesPerHour in any rolling hour, calendar and reminder writes together; and when all are free again. Check before a bulk change, and leave room to undo it.",
+    description: "How many write calls this endpoint allows now, out of writesPerHour in any rolling hour, every write this endpoint offers counted together; and when all are free again. Check before a bulk change, and leave room to undo it.",
     command: [], scope: nil, parameters: [])
 
 let writesPerHour = 20
@@ -87,7 +94,7 @@ struct WriteBudget: Equatable {
 
     /// writesLeft, writesPerHour and writesResetAt, a time in this Mac's zone or null.
     var object: [String: Any] {
-        ["writesLeft": left, "writesPerHour": perHour, "writesResetAt": resetAt.map { iso($0) as Any } ?? NSNull()]
+        ["writesLeft": left, "writesPerHour": perHour, "writesResetAt": resetAt.map { zonedISO($0) as Any } ?? NSNull()]
     }
 
     /// `object` as compact JSON.
@@ -109,8 +116,13 @@ func writeBudget(_ times: [Double], now: Double, wallNow: Date, window: Double =
 /// A JSON-RPC response to a write call with the budget as its error's data, when it is an error without data
 /// and there is a budget to tell; anything else as it is. A tool result carries it as a text part instead.
 func withBudget(_ response: [String: Any], _ budget: WriteBudget?) -> [String: Any] {
-    guard var error = response["error"] as? [String: Any], error["data"] == nil, let budget else { return response }
-    error["data"] = budget.object
+    guard var error = response["error"] as? [String: Any], let budget else { return response }
+    switch error["data"] {
+    case nil: error["data"] = budget.object
+    // Data already there (the version refusal's supported and requested) keeps its keys; the budget joins them.
+    case let data as [String: Any]: error["data"] = data.merging(budget.object) { kept, _ in kept }
+    default: return response
+    }
     var response = response
     response["error"] = error
     return response
@@ -239,7 +251,7 @@ final class WriteGuard {
         count.withLock { times.removeAll { $0 <= now - writeWindow } }
         if let wait = secondsUntilNextWrite(times, now: now) {
             let minutes = wholeMinutes(wait)
-            let at = iso(wholeSecondUp(Date().addingTimeInterval(wait)))
+            let at = zonedISO(wholeSecondUp(Date().addingTimeInterval(wait)))
             marks.append("write-limit")
             return toolResult("The limit of \(writesPerHour) \(noun) write calls an hour through this endpoint is "
                 + "reached, so nothing was changed. The next write call is possible in about \(minutes) "
