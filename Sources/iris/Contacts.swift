@@ -13,8 +13,11 @@ struct ContactsCommand: ParsableCommand {
 private let accessNote = """
     The first run asks for Contacts access; a prompt not answered within \(accessPromptSeconds) seconds is an \
     error, and the call can be repeated once it is answered. A denial is changed under System Settings › \
-    Privacy & Security › Contacts. A contact's note and image are never read.
+    Privacy & Security › Contacts. With --never-ask, as iris mcp --http passes it, a Mac that was never asked is an \
+    error instead of a prompt. A contact's note and image are never read.
     """
+
+private let neverAskHelp: ArgumentHelp = "Never show the Contacts permission dialog: when Iris has not been given Contacts access yet, fail instead. iris mcp --http passes it, so a remote call never puts a dialog on a Mac nobody may be at."
 
 struct ContactSearch: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -44,6 +47,9 @@ struct ContactSearch: AsyncParsableCommand {
     @Option(help: "At most this many contacts, 1 to 200.")
     var limit = 25
 
+    @Flag(help: neverAskHelp)
+    var neverAsk = false
+
     func validate() throws {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ValidationError("the query must not be empty")
@@ -52,7 +58,7 @@ struct ContactSearch: AsyncParsableCommand {
     }
 
     func run() async throws {
-        let store = try await grantedContactStore()
+        let store = try await grantedContactStore(neverAsk: neverAsk)
         let predicate = switch contactQuery(query) {
         case .email(let address): CNContact.predicateForContacts(matchingEmailAddress: address)
         case .phone(let number): CNContact.predicateForContacts(matching: CNPhoneNumber(stringValue: number))
@@ -79,8 +85,11 @@ struct ContactShow: AsyncParsableCommand {
     @Argument(help: "Contact id, from `iris contacts search`.")
     var id: String
 
+    @Flag(help: neverAskHelp)
+    var neverAsk = false
+
     func run() async throws {
-        let store = try await grantedContactStore()
+        let store = try await grantedContactStore(neverAsk: neverAsk)
         let contact: CNContact
         do {
             contact = try store.unifiedContact(withIdentifier: id, keysToFetch: contactShowKeys)
@@ -275,9 +284,24 @@ func contactsPermission() -> String {
     }
 }
 
-func grantedContactStore() async throws -> CNContactStore {
+let contactsNotAsked = "Iris has not been given Contacts access yet; choose Read Only for Contacts in the Iris menu on the Mac"
+private let contactsDenied = "contacts access denied; allow Iris under System Settings › Privacy & Security › Contacts"
+
+/// Why a command cannot read contacts before it asks anything: denied, or never asked while it may not ask. nil
+/// when it may go on: access given, or never asked and it may ask.
+func contactsRefusal(_ status: CNAuthorizationStatus, neverAsk: Bool) -> String? {
+    switch status {
+    case .authorized: nil
+    case .notDetermined: neverAsk ? contactsNotAsked : nil
+    default: contactsDenied
+    }
+}
+
+func grantedContactStore(neverAsk: Bool = false) async throws -> CNContactStore {
     let store = CNContactStore()
-    switch CNContactStore.authorizationStatus(for: .contacts) {
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if let refusal = contactsRefusal(status, neverAsk: neverAsk) { throw IrisError(refusal) }
+    switch status {
     case .authorized:
         return store
     case .notDetermined:
@@ -291,5 +315,5 @@ func grantedContactStore() async throws -> CNContactStore {
     default:
         break
     }
-    throw IrisError("contacts access denied; allow Iris under System Settings › Privacy & Security › Contacts")
+    throw IrisError(contactsDenied)
 }

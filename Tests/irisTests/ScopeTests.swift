@@ -1,3 +1,4 @@
+import Contacts
 import EventKit
 import XCTest
 @testable import iris
@@ -313,6 +314,39 @@ final class ScopeTests: XCTestCase {
         }
     }
 
+    /// Over HTTP a contacts call never asks for Contacts: --never-ask is in the command, whatever the caller sends.
+    func testNeverAskSurvivesCallerArguments() throws {
+        let scope = HTTPScope(calendars: nil, folders: nil, contacts: true)
+        let search = try XCTUnwrap(tools.first { $0.name == "contacts" }).limited(to: scope)
+        let show = try XCTUnwrap(tools.first { $0.name == "show_contact" }).limited(to: scope)
+        for word in ["--never-ask", "--no-never-ask", "--help", "-h"] {
+            let parsed = try ContactSearch.parse(Array(try search.argv(["query": word, "limit": 3]).dropFirst(2)))
+            XCTAssertTrue(parsed.neverAsk, word)
+            XCTAssertEqual(parsed.query, word)
+            let shown = try ContactShow.parse(Array(try show.argv(["id": word]).dropFirst(2)))
+            XCTAssertTrue(shown.neverAsk, word)
+            XCTAssertEqual(shown.id, word)
+        }
+        XCTAssertThrowsError(try search.argv(["query": "a", "neverAsk": false]))
+        // Over stdio it is not passed: the first run asks, as before.
+        let stdio = try XCTUnwrap(tools.first { $0.name == "contacts" })
+        XCTAssertFalse(try ContactSearch.parse(Array(try stdio.argv(["query": "a"]).dropFirst(2))).neverAsk)
+    }
+
+    /// Never asked, a command that may not ask refuses with the menu's way out; one that may, asks. Denied is denied.
+    func testContactsRefusal() {
+        XCTAssertNil(contactsRefusal(.authorized, neverAsk: true))
+        XCTAssertNil(contactsRefusal(.authorized, neverAsk: false))
+        XCTAssertNil(contactsRefusal(.notDetermined, neverAsk: false))
+        XCTAssertEqual(contactsRefusal(.notDetermined, neverAsk: true),
+                       "Iris has not been given Contacts access yet; choose Read Only for Contacts in the Iris menu on the Mac")
+        for status in [CNAuthorizationStatus.denied, .restricted] {
+            for neverAsk in [false, true] {
+                XCTAssertEqual(contactsRefusal(status, neverAsk: neverAsk)?.hasPrefix("contacts access denied"), true)
+            }
+        }
+    }
+
     func testReadyLine() throws {
         for contacts in [false, true] {
             let scope = HTTPScope(calendars: ["c1"], folders: nil, contacts: contacts)
@@ -340,10 +374,10 @@ final class ScopeTests: XCTestCase {
         // A tool whose command takes no scope option is refused, even when the scope says all.
         let unscoped = Tool(name: "unscoped", description: "", command: ["calendar", "add"], scope: nil, parameters: [])
         XCTAssertThrowsError(try unscoped.limited(to: HTTPScope(calendars: nil, folders: nil)))
-        // Contacts are shared whole: no ids after the command; and never offered while not shared.
+        // Contacts are shared whole: no ids after the command, only --never-ask; and never offered while not shared.
         for name in ["contacts", "show_contact"] {
             let tool = try XCTUnwrap(tools.first { $0.name == name })
-            XCTAssertEqual(try tool.limited(to: scope).command, tool.command, name)
+            XCTAssertEqual(try tool.limited(to: scope).command, tool.command + ["--never-ask"], name)
             XCTAssertThrowsError(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil, writes: true,
                                                                 reminderWrites: true)), name)
         }

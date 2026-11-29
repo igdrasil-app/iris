@@ -1,4 +1,5 @@
 import AppKit
+import Contacts
 import EventKit
 import ServiceManagement
 import Sparkle
@@ -99,7 +100,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     private var permissions: Permissions {
         Permissions(calendar: EKEventStore.authorizationStatus(for: .event),
-                    reminders: EKEventStore.authorizationStatus(for: .reminder), notes: notes)
+                    reminders: EKEventStore.authorizationStatus(for: .reminder), notes: notes,
+                    contacts: CNContactStore.authorizationStatus(for: .contacts))
     }
 
     private func model() -> MenuModel {
@@ -226,6 +228,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         case .askCalendar: allowAccess()
         case .askNotes: allowNotesAccess()
         case .askReminders: allowRemindersAccess()
+        case .askContacts: allowContactsAccess(then: nil)
         case .open(let pane): NSWorkspace.shared.open(pane.url)
         }
     }
@@ -235,6 +238,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         case .tick(let tick): change(tick)
         case .fixFile: offerReset()
         case .ask(let action): perform(action)
+        case .askThen(.askContacts, let tick): allowContactsAccess(then: tick)
+        case .askThen(let action, _): perform(action)
         case .openNotes:
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Notes.app"),
                                                configuration: NSWorkspace.OpenConfiguration())
@@ -310,6 +315,18 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
                 _ = try await store.requestFullAccessToReminders()
             } catch {
                 showError(error)
+            }
+            refresh()
+        }
+    }
+
+    /// Asks for Contacts here, where the owner is clicking, and only once it is given applies the tick; refused, nothing
+    /// is written, and the row says Needs Access.
+    private func allowContactsAccess(then tick: ScopeTick?) {
+        NSApp.activate()
+        Task {
+            await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
+                if let tick { change(tick) }
             }
             refresh()
         }
@@ -404,6 +421,13 @@ private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
     return (try? listWithoutAsking(arguments)).flatMap { shareItems(kind, $0) }
 }
 
+/// Runs `apply` only when `request`, which asks for a permission, answers that it was given; a refusal, as false or
+/// as an error, applies nothing.
+@MainActor
+func afterAsking(_ request: () async throws -> Bool, apply: () -> Void) async {
+    if (try? await request()) == true { apply() }
+}
+
 /// Works out an answer off the main thread, since remote access and the items to share are looked up by child
 /// processes and can take seconds. One at a time: a start while one runs starts the next once it has answered,
 /// so the last answer shown is never older than the last start.
@@ -451,12 +475,14 @@ struct Permissions {
     let calendar: EKAuthorizationStatus
     let reminders: EKAuthorizationStatus
     let notes: String  // as notesPermission answers
+    var contacts = CNAuthorizationStatus.authorized
 }
 
 enum SettingsPane: String {
     case calendars = "Privacy_Calendars"
     case reminders = "Privacy_Reminders"
     case automation = "Privacy_Automation"
+    case contacts = "Privacy_Contacts"
 
     var url: URL { URL(string: "x-apple.systempreferences:com.apple.preference.security?\(rawValue)")! }
 }
@@ -465,6 +491,7 @@ enum RowAction: Equatable {
     case askCalendar
     case askNotes
     case askReminders
+    case askContacts
     case open(SettingsPane)
 }
 
@@ -511,7 +538,7 @@ enum ShareSource: Equatable {
 
 func shareSource(_ kind: ScopeKind, _ permissions: Permissions, _ listed: [ShareItem]?) -> ShareSource {
     switch kind {
-    case .contacts: return .listed([])
+    case .contacts: return permissions.contacts == .notDetermined ? .ask(.askContacts) : .listed([])
     case .lists where permissions.reminders == .notDetermined: return .ask(.askReminders)
     case .folders where permissions.notes == "not determined": return .ask(.askNotes)
     case .folders where permissions.notes == "unknown (Notes not running)": return .openNotes
@@ -523,6 +550,7 @@ enum ShareAction: Equatable {
     case tick(ScopeTick)
     case fixFile
     case ask(RowAction)
+    case askThen(RowAction, ScopeTick)  // ask for the access first; the tick only once it is given
     case openNotes
 }
 
@@ -567,6 +595,10 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
         case .off: !shared
         case .readOnly: shared && !writes
         case .readWrite: shared && writes
+        }
+        // Contacts never asked: Read Only asks first, here, so no remote call ever has to.
+        if kind == .contacts, level == .readOnly, case .ask(let action) = source {
+            return ShareEntry.choice(level.title, on: on, .askThen(action, .access(kind, level)))
         }
         return ShareEntry.choice(level.title, on: on, .tick(.access(kind, level)))
     }
@@ -653,6 +685,7 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// short of full access, Reminders denied or write only, Notes denied. Not determined is no problem for
 /// Reminders or Notes, as for the icon's dot: many people never use them with Iris; `iris reminders lists`
 /// asks for Reminders, and Allow Notes Access… under Settings for Notes. A row that looks well never asks.
+/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first.
 ///
 /// The switch is on while the switch's server runs, starts or cannot start, and while any other server runs; it
 /// cannot be turned off while only others run, since Iris does not stop what it did not start.
@@ -680,6 +713,10 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
     case .fullAccess, .notDetermined: nil
     default: .open(.reminders)
     }
+    let contactsFix: RowAction? = switch permissions.contacts {
+    case .authorized, .notDetermined: nil
+    default: .open(.contacts)
+    }
     let state: RemoteState? = if case .known(let state) = remote { state } else { nil }
     // With no server of its own running, any other running is what the menu shows, a failure to start included.
     let outside = server.pid == nil && !otherServers(remote, server).isEmpty
@@ -688,7 +725,7 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
         row("Calendar", state?.calendar, problem: calendarFix),
         row("Reminders", state?.reminders, problem: remindersFix),
         row("Notes", state?.notes, problem: permissions.notes == "denied" ? .open(.automation) : nil),
-        row("Contacts", state?.contacts, problem: nil),
+        row("Contacts", state?.contacts, problem: contactsFix),
     ], offersNotesAccess: permissions.notes == "not determined",
        switchOn: server.phase != .off || outside, switchEnabled: !outside, failure: failure)
 }

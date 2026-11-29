@@ -731,7 +731,8 @@ extension Tool {
     /// "all". A tool that takes onlyMine also gets --only-mine in its command, and loses the parameter, unless
     /// the scope file says "sharedEvents": true; one that takes notRepeating always gets --not-repeating, and
     /// loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped; so is a
-    /// contacts tool when the scope does not share contacts.
+    /// contacts tool when the scope does not share contacts. A contacts tool always gets --never-ask, so a remote call
+    /// never shows the Contacts permission dialog.
     func limited(to scope: HTTPScope) throws -> Tool {
         guard let kind = self.scope else {
             throw IrisError("\(name) cannot be limited to the scope file, so it cannot be offered over HTTP")
@@ -746,6 +747,7 @@ extension Tool {
                               as: UTF8.self)
             command += [option, json]
         }
+        if kind == .contacts { command.append("--never-ask") }
         if !scope.sharedEvents && parameters.contains(where: { $0.name == onlyMineParameter.name }) {
             command.append("--only-mine")
             parameters.removeAll { $0.name == onlyMineParameter.name }

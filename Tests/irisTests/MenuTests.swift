@@ -1,4 +1,5 @@
 import AppKit
+import Contacts
 import EventKit
 import Sparkle
 import XCTest
@@ -588,6 +589,46 @@ final class MenuTests: XCTestCase {
         entries.compactMap { entry -> ShareAction? in
             if case .choice(_, _, _, _, let action) = entry { action } else { nil }
         }
+    }
+
+    /// Denied or restricted is Needs Access, opening its pane; never asked is no problem, and Read Only asks first.
+    func testContactsPermission() {
+        let on = RemoteAnswer.known(state(listeners: [(8788, .current)]))
+        for status in [CNAuthorizationStatus.denied, .restricted] {
+            let permissions = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted", contacts: status)
+            XCTAssertEqual(menuModel(on, permissions).rows[3],
+                           AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: .open(.contacts)))
+            XCTAssertEqual(menuModel(on, permissions).rows.prefix(3), menuModel(on, fine).rows.prefix(3))
+            XCTAssertEqual(shareSource(.contacts, permissions, nil), .listed([]))
+        }
+        let undecided = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted", contacts: .notDetermined)
+        XCTAssertEqual(menuModel(on, undecided).rows, menuModel(on, fine).rows)
+        XCTAssertEqual(SettingsPane.contacts.url.absoluteString,
+                       "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts")
+        // Never asked: Read Only asks, and carries the tick to make once access is given; Off is a plain tick.
+        let source = shareSource(.contacts, undecided, nil)
+        XCTAssertEqual(source, .ask(.askContacts))
+        let off = shareMenu(.contacts, .missing, source)
+        XCTAssertEqual(lines(off.choices), ["✓ Off", "  Read Only"])
+        XCTAssertEqual(actions(off.choices), [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly))])
+        XCTAssertNil(off.which)
+        // Given or denied: Read Only is the tick itself.
+        XCTAssertEqual(actions(shareMenu(.contacts, .missing, shareSource(.contacts, fine, nil)).choices)[1],
+                       .tick(.access(.contacts, .readOnly)))
+    }
+
+    /// The tick waits for the answer, and is made only when access was given.
+    @MainActor
+    func testAfterAsking() async {
+        var order: [String] = []
+        await afterAsking({ order.append("asked"); return true }) { order.append("applied") }
+        XCTAssertEqual(order, ["asked", "applied"])
+        order = []
+        await afterAsking({ order.append("asked"); return false }) { order.append("applied") }
+        XCTAssertEqual(order, ["asked"])
+        order = []
+        await afterAsking({ order.append("asked"); throw IrisError("denied") }) { order.append("applied") }
+        XCTAssertEqual(order, ["asked"])
     }
 
     func testContactsShareMenu() {
