@@ -82,13 +82,13 @@ struct HTTPScope {
     var reminderWrites = false
     var contacts = false
 
-    /// nil for contacts: when shared, they are shared whole.
+    /// Contacts, shared whole, read as "all" (nil) when shared and none when not.
     func ids(_ kind: ScopeKind) -> Set<String>? {
         switch kind {
         case .calendars: calendars
         case .folders: folders
         case .lists: lists
-        case .contacts: nil
+        case .contacts: contacts ? nil : []
         }
     }
 }
@@ -730,19 +730,19 @@ extension Tool {
     /// This tool with the scope's ids for its kind right after the command, none where the scope file says
     /// "all". A tool that takes onlyMine also gets --only-mine in its command, and loses the parameter, unless
     /// the scope file says "sharedEvents": true; one that takes notRepeating always gets --not-repeating, and
-    /// loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped; so is a
-    /// contacts tool when the scope does not share contacts. A contacts tool always gets --never-ask, so a remote call
-    /// never shows the Contacts permission dialog.
+    /// loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped, and so is
+    /// one the scope limits that has no option to carry it: a contacts tool when the scope does not share contacts. A
+    /// contacts tool always gets --never-ask, so a remote call never shows the Contacts permission dialog.
     func limited(to scope: HTTPScope) throws -> Tool {
         guard let kind = self.scope else {
             throw IrisError("\(name) cannot be limited to the scope file, so it cannot be offered over HTTP")
         }
-        if kind == .contacts && !scope.contacts {
-            throw IrisError("\(name) reads contacts, which the scope file does not share, so it cannot be offered over HTTP")
-        }
         var command = self.command
         var parameters = self.parameters
-        if let ids = scope.ids(kind), let option = kind.option {
+        if let ids = scope.ids(kind) {
+            guard let option = kind.option else {
+                throw IrisError("\(name) has no option to limit it to the scope file, so it cannot be offered over HTTP")
+            }
             let json = String(decoding: try JSONSerialization.data(withJSONObject: ids.sorted(), options: .withoutEscapingSlashes),
                               as: UTF8.self)
             command += [option, json]

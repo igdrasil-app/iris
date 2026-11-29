@@ -325,10 +325,14 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     private func allowContactsAccess(then tick: ScopeTick?) {
         NSApp.activate()
         Task {
-            await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
+            let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
                 if let tick { change(tick) }
             }
             refresh()
+            if !given {
+                showProblem("Contacts access was not given", "Nothing was shared. To allow it, turn Iris on under System "
+                    + "Settings › Privacy & Security › Contacts, then choose Read Only for Contacts again.")
+            }
         }
     }
 
@@ -422,10 +426,12 @@ private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
 }
 
 /// Runs `apply` only when `request`, which asks for a permission, answers that it was given; a refusal, as false or
-/// as an error, applies nothing.
+/// as an error, applies nothing. Whether it was given.
 @MainActor
-func afterAsking(_ request: () async throws -> Bool, apply: () -> Void) async {
-    if (try? await request()) == true { apply() }
+func afterAsking(_ request: () async throws -> Bool, apply: () -> Void) async -> Bool {
+    guard (try? await request()) == true else { return false }
+    apply()
+    return true
 }
 
 /// Works out an answer off the main thread, since remote access and the items to share are looked up by child
@@ -685,7 +691,8 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// short of full access, Reminders denied or write only, Notes denied. Not determined is no problem for
 /// Reminders or Notes, as for the icon's dot: many people never use them with Iris; `iris reminders lists`
 /// asks for Reminders, and Allow Notes Access… under Settings for Notes. A row that looks well never asks.
-/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first.
+/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first, unless the
+/// file shares Contacts already: then a click asks.
 ///
 /// The switch is on while the switch's server runs, starts or cannot start, and while any other server runs; it
 /// cannot be turned off while only others run, since Iris does not stop what it did not start.
@@ -713,11 +720,12 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
     case .fullAccess, .notDetermined: nil
     default: .open(.reminders)
     }
+    let state: RemoteState? = if case .known(let state) = remote { state } else { nil }
     let contactsFix: RowAction? = switch permissions.contacts {
-    case .authorized, .notDetermined: nil
+    case .authorized: nil
+    case .notDetermined: state?.contacts?.access == "read" ? .askContacts : nil
     default: .open(.contacts)
     }
-    let state: RemoteState? = if case .known(let state) = remote { state } else { nil }
     // With no server of its own running, any other running is what the menu shows, a failure to start included.
     let outside = server.pid == nil && !otherServers(remote, server).isEmpty
     let failure: String? = if case .failed(let reason) = server.phase, !outside { reason } else { nil }

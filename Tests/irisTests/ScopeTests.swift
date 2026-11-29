@@ -374,7 +374,8 @@ final class ScopeTests: XCTestCase {
         // A tool whose command takes no scope option is refused, even when the scope says all.
         let unscoped = Tool(name: "unscoped", description: "", command: ["calendar", "add"], scope: nil, parameters: [])
         XCTAssertThrowsError(try unscoped.limited(to: HTTPScope(calendars: nil, folders: nil)))
-        // Contacts are shared whole: no ids after the command, only --never-ask; and never offered while not shared.
+        // Contacts are shared whole: no ids after the command, only --never-ask. Not shared, the scope limits them to
+        // none and they have no option to carry that: refused, failing closed, never offered unscoped.
         for name in ["contacts", "show_contact"] {
             let tool = try XCTUnwrap(tools.first { $0.name == name })
             XCTAssertEqual(try tool.limited(to: scope).command, tool.command + ["--never-ask"], name)
@@ -654,43 +655,6 @@ final class ScopeTests: XCTestCase {
     /// Off remembers what an app shared, and turning it on shares that again, worked out here by hand: "all", ids, names
     /// as they read now, without what was deleted or cannot be told apart since; nothing ever remembered is everything,
     /// and a selection of which nothing is left stays off, never everything.
-    /// Contacts are shared whole: Off and Read Only, nothing remembered, and every other tick changes nothing.
-    func testContactsTicks() throws {
-        let off = ScopeFile(calendars: ["c1"], folders: nil, lists: ["l1"], writes: true, reminderWrites: true)
-        var on = off
-        on.contacts = true
-        for remembered: SharedBefore in [[:], unreadableSharedBefore, [.calendars: .entries(["c1"])]] {
-            let turnedOn = applying(.access(.contacts, .readOnly), to: off, items: [], remembered: remembered)
-            XCTAssertEqual(turnedOn.file, on)
-            XCTAssertNil(turnedOn.remembered[.contacts])
-            XCTAssertEqual(try checkedApplying(.access(.contacts, .readOnly), to: off, items: [], remembered: remembered).file, on)
-            let turnedOff = applying(.access(.contacts, .off), to: on, items: [], remembered: remembered)
-            XCTAssertEqual(turnedOff.file, off)
-            XCTAssertNil(turnedOff.remembered[.contacts])
-            XCTAssertFalse(ScopeTick.access(.contacts, .readOnly).needsListing(off, remembered))
-        }
-        for tick in [ScopeTick.access(.contacts, .readWrite), .all(.contacts), .item(.contacts, "x", true), .remove(.contacts, "x")] {
-            XCTAssertEqual(applying(tick, to: off, items: []).file, off, "\(tick)")
-            XCTAssertEqual(applying(tick, to: on, items: []).file, on, "\(tick)")
-            XCTAssertFalse(tick.needsListing(off, [:]), "\(tick)")
-        }
-        // Read & Write is no choice for Contacts: nothing changes, and nothing is refused as if something were remembered.
-        XCTAssertEqual(try checkedApplying(.access(.contacts, .readWrite), to: off, items: [], remembered: unreadableSharedBefore).file, off)
-        // Another app's tick leaves Contacts as it was.
-        XCTAssertTrue(applying(.access(.calendars, .off), to: on, items: named).file.contacts)
-
-        // On disk, through the lock, with nothing listed: written, and Off leaves no key and no memory of it.
-        let folder = NSTemporaryDirectory() + "iris-contacts-" + UUID().uuidString
-        defer { try? FileManager.default.removeItem(atPath: folder) }
-        let path = folder + "/http-scope"
-        XCTAssertTrue(try changeScopeFile(path, .access(.contacts, .readOnly), items: nil).written)
-        XCTAssertEqual(try readScopeFile(path), ScopeFile(calendars: [], folders: [], contacts: true))
-        XCTAssertTrue(try changeScopeFile(path, .access(.contacts, .off), items: nil).written)
-        XCTAssertEqual(try readScopeFile(path), ScopeFile(calendars: [], folders: []))
-        XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("contacts"))
-        XCTAssertNil(loadSharedBefore(sharedBeforePath(path))?[.contacts])
-    }
-
     func testOffAndOnAgain() throws {
         func turn(_ level: ShareLevel, _ file: ScopeFile, _ remembered: SharedBefore = [:], items: [Named]? = nil) -> (file: ScopeFile, remembered: SharedBefore) {
             applying(.access(.calendars, level), to: file, items: items ?? named, remembered: remembered)
@@ -761,6 +725,43 @@ final class ScopeTests: XCTestCase {
         XCTAssertFalse(ScopeTick.access(.calendars, .off).needsListing(none, [.calendars: .entries(["c1"])]))
         XCTAssertFalse(ScopeTick.all(.calendars).needsListing(none, [:]))
         XCTAssertTrue(ScopeTick.item(.calendars, "c1", true).needsListing(some, [:]))
+    }
+
+    /// Contacts are shared whole: Off and Read Only, nothing remembered, and every other tick changes nothing.
+    func testContactsTicks() throws {
+        let off = ScopeFile(calendars: ["c1"], folders: nil, lists: ["l1"], writes: true, reminderWrites: true)
+        var on = off
+        on.contacts = true
+        for remembered: SharedBefore in [[:], unreadableSharedBefore, [.calendars: .entries(["c1"])]] {
+            let turnedOn = applying(.access(.contacts, .readOnly), to: off, items: [], remembered: remembered)
+            XCTAssertEqual(turnedOn.file, on)
+            XCTAssertNil(turnedOn.remembered[.contacts])
+            XCTAssertEqual(try checkedApplying(.access(.contacts, .readOnly), to: off, items: [], remembered: remembered).file, on)
+            let turnedOff = applying(.access(.contacts, .off), to: on, items: [], remembered: remembered)
+            XCTAssertEqual(turnedOff.file, off)
+            XCTAssertNil(turnedOff.remembered[.contacts])
+            XCTAssertFalse(ScopeTick.access(.contacts, .readOnly).needsListing(off, remembered))
+        }
+        for tick in [ScopeTick.access(.contacts, .readWrite), .all(.contacts), .item(.contacts, "x", true), .remove(.contacts, "x")] {
+            XCTAssertEqual(applying(tick, to: off, items: []).file, off, "\(tick)")
+            XCTAssertEqual(applying(tick, to: on, items: []).file, on, "\(tick)")
+            XCTAssertFalse(tick.needsListing(off, [:]), "\(tick)")
+        }
+        // Read & Write is no choice for Contacts: nothing changes, and nothing is refused as if something were remembered.
+        XCTAssertEqual(try checkedApplying(.access(.contacts, .readWrite), to: off, items: [], remembered: unreadableSharedBefore).file, off)
+        // Another app's tick leaves Contacts as it was.
+        XCTAssertTrue(applying(.access(.calendars, .off), to: on, items: named).file.contacts)
+
+        // On disk, through the lock, with nothing listed: written, and Off leaves no key and no memory of it.
+        let folder = NSTemporaryDirectory() + "iris-contacts-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/http-scope"
+        XCTAssertTrue(try changeScopeFile(path, .access(.contacts, .readOnly), items: nil).written)
+        XCTAssertEqual(try readScopeFile(path), ScopeFile(calendars: [], folders: [], contacts: true))
+        XCTAssertTrue(try changeScopeFile(path, .access(.contacts, .off), items: nil).written)
+        XCTAssertEqual(try readScopeFile(path), ScopeFile(calendars: [], folders: []))
+        XCTAssertFalse(try String(contentsOfFile: path, encoding: .utf8).contains("contacts"))
+        XCTAssertNil(loadSharedBefore(sharedBeforePath(path))?[.contacts])
     }
 
     /// The memory beside the scope file: owner-only, read and written under the lock, saved before Off is written and

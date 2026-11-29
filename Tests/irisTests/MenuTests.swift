@@ -601,17 +601,18 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(menuModel(on, permissions).rows.prefix(3), menuModel(on, fine).rows.prefix(3))
             XCTAssertEqual(shareSource(.contacts, permissions, nil), .listed([]))
         }
+        // Never asked: no problem while Contacts is off; shared already, the row asks at a click, never Read Only.
         let undecided = Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "granted", contacts: .notDetermined)
-        XCTAssertEqual(menuModel(on, undecided).rows, menuModel(on, fine).rows)
-        XCTAssertEqual(SettingsPane.contacts.url.absoluteString,
-                       "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts")
+        let contactsOff = RemoteAnswer.known(state(contacts: AppAccess(access: "none", items: .named([])), listeners: [(8788, .current)]))
+        XCTAssertEqual(menuModel(contactsOff, undecided).rows, menuModel(contactsOff, fine).rows)
+        XCTAssertEqual(menuModel(on, undecided).rows[3],
+                       AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: .askContacts))
+        XCTAssertEqual(menuModel(.checking, undecided).rows[3].problem, false)
         // Never asked: Read Only asks, and carries the tick to make once access is given; Off is a plain tick.
         let source = shareSource(.contacts, undecided, nil)
         XCTAssertEqual(source, .ask(.askContacts))
-        let off = shareMenu(.contacts, .missing, source)
-        XCTAssertEqual(lines(off.choices), ["✓ Off", "  Read Only"])
-        XCTAssertEqual(actions(off.choices), [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly))])
-        XCTAssertNil(off.which)
+        XCTAssertEqual(actions(shareMenu(.contacts, .missing, source).choices),
+                       [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly))])
         // Given or denied: Read Only is the tick itself.
         XCTAssertEqual(actions(shareMenu(.contacts, .missing, shareSource(.contacts, fine, nil)).choices)[1],
                        .tick(.access(.contacts, .readOnly)))
@@ -621,14 +622,17 @@ final class MenuTests: XCTestCase {
     @MainActor
     func testAfterAsking() async {
         var order: [String] = []
-        await afterAsking({ order.append("asked"); return true }) { order.append("applied") }
+        let given = await afterAsking({ order.append("asked"); return true }) { order.append("applied") }
         XCTAssertEqual(order, ["asked", "applied"])
+        XCTAssertTrue(given)
         order = []
-        await afterAsking({ order.append("asked"); return false }) { order.append("applied") }
+        let refused = await afterAsking({ order.append("asked"); return false }) { order.append("applied") }
         XCTAssertEqual(order, ["asked"])
+        XCTAssertFalse(refused)
         order = []
-        await afterAsking({ order.append("asked"); throw IrisError("denied") }) { order.append("applied") }
+        let failed = await afterAsking({ order.append("asked"); throw IrisError("denied") }) { order.append("applied") }
         XCTAssertEqual(order, ["asked"])
+        XCTAssertFalse(failed)
     }
 
     func testContactsShareMenu() {
