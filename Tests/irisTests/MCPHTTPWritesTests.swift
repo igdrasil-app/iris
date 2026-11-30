@@ -187,6 +187,13 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(writeBudget(full, now: 1100, wallNow: wall),
                        WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(1024 + 3600 - 1100)))
         XCTAssertEqual(writeBudget(full, now: 1024 + 3600, wallNow: wall).resetAt, nil)
+        // The refusal cap: below it the writes decide; at it none is left until the oldest refusal ages out.
+        let refused = (0..<refusalsPerHour).map { 500 + Double($0) }
+        XCTAssertEqual(writeBudget([900], refused: Array(refused.dropFirst()), now: 1000, wallNow: wall),
+                       writeBudget([900], now: 1000, wallNow: wall))
+        XCTAssertEqual(writeBudget([900], refused: refused, now: 1000.5, wallNow: wall),
+                       WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(3100)))
+        XCTAssertEqual(writeBudget([], refused: refused, now: 500 + 3600, wallNow: wall).left, 20)
         // Never early: a reset at .1 or .9 of a second is the next whole second, a whole second stays.
         XCTAssertEqual(writeBudget([900.1], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3501))
         XCTAssertEqual(writeBudget([900.9], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3501))
@@ -252,11 +259,12 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual((invalid["error"] as? [String: Any])?["code"] as? Int, -32602)
         XCTAssertEqual(data(invalid)?["writesLeft"] as? Int, writesPerHour)
         XCTAssertTrue(data(invalid)?["writesResetAt"] is NSNull)
-        // Thrown once counted (the server stopping): stays counted, and the budget says so.
+        // Thrown before any process launched (the server stopping): given back, and the budget says so.
         let stopping = asked("{}", { throw RPCError(code: -32603, message: "the server is stopping") })
         XCTAssertEqual((stopping["error"] as? [String: Any])?["message"] as? String, "the server is stopping")
-        XCTAssertEqual(data(stopping)?["writesLeft"] as? Int, writesPerHour - 1)
-        XCTAssertEqual(try counted(folder), 1)
+        XCTAssertEqual(data(stopping)?["writesLeft"] as? Int, writesPerHour)
+        XCTAssertEqual(try counted(folder), 0)
+        _ = asked("{}", { ToolCall(result: toolResult("{}"), started: true) })
         // Data already there: an object keeps its keys and gains the budget's; anything else is left as it is.
         let version: [String: Any] = ["error": ["code": -32022, "message": "m", "data": ["supported": ["x"], "requested": "y"]]]
         let merged = try XCTUnwrap(data(withBudget(version, guarding.budget())))
@@ -366,8 +374,15 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertTrue(text.hasPrefix("Too many refused write calls this hour: \(refusalsPerHour) calendar write calls"), text)
         XCTAssertNotNil(text.range(of: #"about 60 minutes, at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)\."#,
                                    options: .regularExpression))
-        XCTAssertTrue(text.contains("\"writesLeft\":\(writesPerHour)"), "not counted, and the budget comes with it")
+        // Not counted; while the cap holds the budget says no write is allowed, until the oldest refusal is an hour old.
         XCTAssertEqual(try counted(folder), 0)
+        let budget = try XCTUnwrap(guarding.budget())
+        XCTAssertEqual(budget.left, 0)
+        XCTAssertTrue(text.contains("\"writesLeft\":0,"), text)
+        let reset = try XCTUnwrap(budget.resetAt).timeIntervalSinceNow
+        XCTAssertTrue(reset > writeWindow - 120 && reset <= writeWindow + 1, "\(reset)")
+        let told = try guarding.call(writeBudgetTool, [:], never, marks: &marks)
+        XCTAssertTrue(recordedText(told).text.contains("\"writesLeft\":0,"))
         XCTAssertEqual(marks.last, "refusal-limit")
         XCTAssertEqual(marks.filter { $0 == "refunded" }.count, refusalsPerHour)
         // A refusal by the limit is not itself counted as refused, and the record has none of them.
@@ -410,6 +425,21 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertFalse(saveFailure(NSError(domain: NSCocoaErrorDomain, code: 4097), name: "Ann", id: "C1").unchanged)
         XCTAssertThrowsError(try contactReadBack("C1", added: true) { _ in throw IrisError.refusal("x") }) {
             XCTAssertEqual(($0 as? IrisError)?.unchanged, false)
+        }
+    }
+
+    // A refund on exit 64 is safe only while no write command gives a usage error after a change: what comes after
+    // one is an IrisError, whatever the read back threw.
+    func testAfterAChangeNeverAUsageError() {
+        let post: [() throws -> Void] = [
+            { throw storeFailure("save", NSError(domain: "x", code: 1)) },
+            { throw unconfirmedNote(folder: "f", reason: "r") },
+            { _ = try readBack("n1", in: AddFolder(id: "f1", name: "f", topLevel: false), scoped: false) { _ in throw ValidationError("x") } },
+            { throw saveFailure(NSError(domain: NSCocoaErrorDomain, code: 4097), name: nil, id: nil) },
+            { try contactReadBack("C1", added: true) { _ in throw ValidationError("x") } },
+        ]
+        for failure in post {
+            XCTAssertThrowsError(try failure()) { XCTAssertTrue($0 is IrisError && !($0 as! IrisError).unchanged, "\($0)") }
         }
     }
 

@@ -388,7 +388,7 @@ func grantedReminderStore() async throws -> EKEventStore {
     default:
         break
     }
-    throw IrisError("reminders access denied; allow Iris under System Settings › Privacy & Security › Reminders")
+    throw IrisError.refusal("reminders access denied; allow Iris under System Settings › Privacy & Security › Reminders")
 }
 
 /// The answer to `request`, which asks for access to `app`. An unanswered prompt keeps the request waiting for as

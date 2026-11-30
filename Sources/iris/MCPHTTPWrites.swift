@@ -31,7 +31,7 @@ func zonedISO(_ date: Date) -> String {
 /// the server from the guard's count. Not in `tools`, so never offered over stdio.
 let writeBudgetTool = Tool(
     name: "write_budget",
-    description: "How many write calls this endpoint allows now, out of writesPerHour in any rolling hour, every write this endpoint offers counted together; and when all are free again. A call counts when it reached Calendar, Reminders, Notes or Contacts, or ended with an outcome not known; one refused before any change does not, but after \(refusalsPerHour) such refusals in an hour every write call is refused for a while. Check before a bulk change, and leave room to undo it.",
+    description: "How many write calls this endpoint allows now, out of writesPerHour in any rolling hour, every write this endpoint offers counted together; and when all are free again. A call counts when it reached Calendar, Reminders, Notes or Contacts, or ended with an outcome not known; one refused before any change is given back, but such refusals are capped at \(refusalsPerHour) an hour, and at the cap no write is allowed until it lifts: writesLeft is then 0 and writesResetAt when it lifts. Check before a bulk change, and leave room to undo it.",
     command: [], scope: nil, parameters: [])
 
 let writesPerHour = 20
@@ -135,9 +135,13 @@ struct WriteBudget: Equatable {
 }
 
 /// The budget the counted writes `times`, on the monotonic clock read as `now`, leave. A monotonic moment
-/// becomes wall time as `wallNow` plus its distance from `now`, rounded up to a whole second.
-func writeBudget(_ times: [Double], now: Double, wallNow: Date, window: Double = writeWindow,
+/// becomes wall time as `wallNow` plus its distance from `now`, rounded up to a whole second. While the refused
+/// calls `refused` are at `refusalsPerHour`, no write is allowed: none left, until the cap lets one through.
+func writeBudget(_ times: [Double], refused: [Double] = [], now: Double, wallNow: Date, window: Double = writeWindow,
                  limit: Int = writesPerHour) -> WriteBudget {
+    if let wait = secondsUntilNextWrite(refused, now: now, window: window, limit: refusalsPerHour) {
+        return WriteBudget(left: 0, perHour: limit, resetAt: wholeSecondUp(wallNow.addingTimeInterval(wait)))
+    }
     let recent = times.filter { $0 > now - window }
     return WriteBudget(left: max(0, limit - recent.count), perHour: limit,
                        resetAt: recent.max().map { wholeSecondUp(wallNow.addingTimeInterval($0 + window - now)) })
@@ -203,7 +207,8 @@ final class WriteGuard {
     private var times: [Double] = []
     private var seeded = false               // under `count`: until then there is no budget to tell
     private let count = NSLock()
-    /// The write calls given back, oldest first, on `monotonicNow`; held only in memory. Used holding `turn`.
+    /// The write calls given back as refused, oldest first, on `monotonicNow`; held only in memory, so a restart
+    /// clears them. Changed holding `turn` and `count`; read holding either.
     private var refusals: [Double] = []
     /// What the writes change, as the refusals name it: "calendar", "reminder", "note", or several, as in
     /// "calendar, reminder or note" (`writeNoun`).
@@ -269,7 +274,7 @@ final class WriteGuard {
 
     /// The write calls allowed now, and when all are free again; nil until `seed`.
     func budget() -> WriteBudget? {
-        count.withLock { seeded ? writeBudget(times, now: monotonicNow(), wallNow: Date()) : nil }
+        count.withLock { seeded ? writeBudget(times, refused: refusals, now: monotonicNow(), wallNow: Date()) : nil }
     }
 
     private func write(_ tool: Tool, _ arguments: [String: Any], _ run: () throws -> ToolCall,
@@ -290,7 +295,7 @@ final class WriteGuard {
                 + "reached, so nothing was changed. The next write call is possible in about \(minutes) "
                 + "minute\(minutes == 1 ? "" : "s"), at \(at).", isError: true)
         }
-        refusals.removeAll { $0 <= now - writeWindow }
+        count.withLock { refusals.removeAll { $0 <= now - writeWindow } }
         if let wait = secondsUntilNextWrite(refusals, now: now, limit: refusalsPerHour) {
             let minutes = wholeMinutes(wait)
             let at = zonedISO(wholeSecondUp(Date().addingTimeInterval(wait)))
@@ -313,9 +318,17 @@ final class WriteGuard {
         }
 
         // A write stopped before it finished already says so (`runTool`), and is recorded as it says.
-        let call = try run()
+        let call: ToolCall
+        do {
+            call = try run()
+        } catch {
+            // Thrown only before a process is launched (the server stopping, no binary): the caller's call was not
+            // refused, so it is given back without counting toward the refusal cap.
+            giveBack(now, refused: false, marks: &marks)
+            throw error
+        }
         // Not started: arguments that make no command line, as a usage error is.
-        if !call.started || call.unchanged { giveBack(now, marks: &marks) }
+        if !call.started || call.unchanged { giveBack(now, refused: true, marks: &marks) }
         guard call.started else { return call.result }
         do {
             try record(tool.name, call.result)
@@ -325,10 +338,11 @@ final class WriteGuard {
         return call.result
     }
 
-    /// Takes back the count of the write call made at `at`, which changed nothing, and counts it as refused.
+    /// Takes back the count of the write call made at `at`, which changed nothing, and with `refused` counts it
+    /// toward the refusal cap.
     /// Saved first, as a count is: one that cannot be saved stays counted, and is not counted as refused.
     /// Called holding `turn`, so the call's time is still the last of `times`.
-    private func giveBack(_ at: Double, marks: inout [String]) {
+    private func giveBack(_ at: Double, refused: Bool, marks: inout [String]) {
         guard times.last == at else { return }
         let kept = Array(times.dropLast())
         do {
@@ -337,8 +351,10 @@ final class WriteGuard {
             marks.append("refund-failed")
             return
         }
-        count.withLock { times = kept }
-        refusals.append(at)
+        count.withLock {
+            times = kept
+            if refused { refusals.append(at) }
+        }
         marks.append("refunded")
     }
 

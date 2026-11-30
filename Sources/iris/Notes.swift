@@ -932,7 +932,7 @@ private func folderFacts(_ script: NSAppleScript, _ folderId: String) throws -> 
     let (result, error) = callHandler(script, "folderFacts", [folderId])
     if let error {
         if (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -1712 {
-            throw IrisError("Notes was slow to answer while Iris checked the folder, and nothing was made; try again "
+            throw IrisError.refusal("Notes was slow to answer while Iris checked the folder, and nothing was made; try again "
                 + "once Notes responds")
         }
         throw notesError(error)
@@ -995,7 +995,7 @@ private func notesError(_ error: NSDictionary) -> IrisError {
     let message = error[NSAppleScript.errorMessage] as? String ?? ""
     switch number {
     case -1743:
-        return IrisError("Iris may not control Notes; \(notesAutomationFix)")
+        return IrisError.refusal("Iris may not control Notes; \(notesAutomationFix)")
     case -1712:
         return IrisError("Notes did not answer in time; if a permission dialog was open, answer it and run this again")
     default:

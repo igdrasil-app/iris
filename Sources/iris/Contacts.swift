@@ -699,7 +699,7 @@ func contactsRefusal(_ status: CNAuthorizationStatus, neverAsk: Bool) -> String?
 func grantedContactStore(neverAsk: Bool = false) async throws -> CNContactStore {
     let store = CNContactStore()
     let status = CNContactStore.authorizationStatus(for: .contacts)
-    if let refusal = contactsRefusal(status, neverAsk: neverAsk) { throw IrisError(refusal) }
+    if let refusal = contactsRefusal(status, neverAsk: neverAsk) { throw IrisError.refusal(refusal) }
     switch status {
     case .authorized:
         return store
@@ -714,5 +714,5 @@ func grantedContactStore(neverAsk: Bool = false) async throws -> CNContactStore 
     default:
         break
     }
-    throw IrisError(contactsDenied)
+    throw IrisError.refusal(contactsDenied)
 }

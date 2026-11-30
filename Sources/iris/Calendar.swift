@@ -437,7 +437,7 @@ func grantedStore() async throws -> EKEventStore {
     let store = EKEventStore()
     guard try await store.requestFullAccessToEvents() else {
         let fix = EKEventStore.authorizationStatus(for: .event) == .writeOnly ? "give Iris Full Access" : "allow Iris"
-        throw IrisError("calendar access denied; \(fix) under System Settings › Privacy & Security › Calendars")
+        throw IrisError.refusal("calendar access denied; \(fix) under System Settings › Privacy & Security › Calendars")
     }
     return store
 }
