@@ -191,7 +191,10 @@ final class MCPHTTPWritesTests: XCTestCase {
         let refused = (0..<refusalsPerHour).map { 500 + Double($0) }
         XCTAssertEqual(writeBudget([900], refused: Array(refused.dropFirst()), now: 1000, wallNow: wall),
                        writeBudget([900], now: 1000, wallNow: wall))
+        // At the cap the reset is the later of the cap lifting (500 + 3600) and the counted write being free (900 + 3600).
         XCTAssertEqual(writeBudget([900], refused: refused, now: 1000.5, wallNow: wall),
+                       WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(3500)))
+        XCTAssertEqual(writeBudget([], refused: refused, now: 1000.5, wallNow: wall),
                        WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(3100)))
         XCTAssertEqual(writeBudget([], refused: refused, now: 500 + 3600, wallNow: wall).left, 20)
         // Never early: a reset at .1 or .9 of a second is the next whole second, a whole second stays.
@@ -428,8 +431,9 @@ final class MCPHTTPWritesTests: XCTestCase {
         }
     }
 
-    // A refund on exit 64 is safe only while no write command gives a usage error after a change: what comes after
-    // one is an IrisError, whatever the read back threw.
+    // A refund on exit 64 is safe only while no write command gives a usage error after a change. This checks the
+    // helpers that run after a change; a ValidationError thrown directly in a command's run() after its save is not
+    // caught here: AGENTS.md states the rule.
     func testAfterAChangeNeverAUsageError() {
         let post: [() throws -> Void] = [
             { throw storeFailure("save", NSError(domain: "x", code: 1)) },

@@ -136,15 +136,18 @@ struct WriteBudget: Equatable {
 
 /// The budget the counted writes `times`, on the monotonic clock read as `now`, leave. A monotonic moment
 /// becomes wall time as `wallNow` plus its distance from `now`, rounded up to a whole second. While the refused
-/// calls `refused` are at `refusalsPerHour`, no write is allowed: none left, until the cap lets one through.
+/// calls `refused` are at `refusalsPerHour`, no write is allowed: none left, and the reset is the later of the cap
+/// lifting and all counted writes being free again, so it is never early.
 func writeBudget(_ times: [Double], refused: [Double] = [], now: Double, wallNow: Date, window: Double = writeWindow,
                  limit: Int = writesPerHour) -> WriteBudget {
-    if let wait = secondsUntilNextWrite(refused, now: now, window: window, limit: refusalsPerHour) {
-        return WriteBudget(left: 0, perHour: limit, resetAt: wholeSecondUp(wallNow.addingTimeInterval(wait)))
-    }
     let recent = times.filter { $0 > now - window }
+    let allFree = recent.max().map { $0 + window - now }
+    if let wait = secondsUntilNextWrite(refused, now: now, window: window, limit: refusalsPerHour) {
+        return WriteBudget(left: 0, perHour: limit,
+                           resetAt: wholeSecondUp(wallNow.addingTimeInterval(max(wait, allFree ?? 0))))
+    }
     return WriteBudget(left: max(0, limit - recent.count), perHour: limit,
-                       resetAt: recent.max().map { wholeSecondUp(wallNow.addingTimeInterval($0 + window - now)) })
+                       resetAt: allFree.map { wholeSecondUp(wallNow.addingTimeInterval($0)) })
 }
 
 /// A JSON-RPC response to a write call with the budget as its error's data, when it is an error without data
@@ -306,7 +309,8 @@ final class WriteGuard {
         }
         // Counted and saved before the command runs, so a crash cannot forget it; given back once the command says
         // it changed nothing (`giveBack`).
-        // Counted in `times` only once saved, so write_budget never tells a count that is then taken back.
+        // Counted in `times` only once saved, so write_budget never tells a count that is not saved; it can tell one
+        // that is then given back.
         do {
             try saveTimes(times + [now])
             count.withLock { times.append(now) }
@@ -353,7 +357,8 @@ final class WriteGuard {
         }
         count.withLock {
             times = kept
-            if refused { refusals.append(at) }
+            // The cap counts from when the refusal came back, not from when the call began.
+            if refused { refusals.append(monotonicNow()) }
         }
         marks.append("refunded")
     }
