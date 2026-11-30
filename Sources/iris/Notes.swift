@@ -610,7 +610,8 @@ struct NoteAdd: AsyncParsableCommand {
             becomes four spaces, as Notes keeps no tabs. --folder must name one folder: a name several folders \
             share is refused, so give the id from `iris notes folders`. Refused, with nothing created: Recently \
             Deleted, known by its name in any language Notes has at the top of an account, so a folder of yours \
-            there with such a name is refused too; a smart folder (one that shows notes by Iris, an empty one by \
+            there with such a name is refused too, and every folder at the top of an account when Notes' names \
+            for it cannot be read on this macOS (then choose a folder inside one); a smart folder (one that shows notes by Iris, an empty one by \
             Notes itself, whose error then reads as an unconfirmed note); a folder of an account other than \
             iCloud or On My Mac; and with --not-shared, a folder shared with other people, itself or through a \
             folder it is in. Existing notes are never changed, added to or deleted.
@@ -619,8 +620,9 @@ struct NoteAdd: AsyncParsableCommand {
             notes in that folder (`iris notes list --folder`) before adding it again, never add it again blindly.
 
             The first run asks to let Iris control Notes; a denial is changed under System Settings › Privacy & \
-            Security › Automation. Notes gets 10 seconds to answer each request before the note is sent, so a \
-            slow Notes fails with nothing made, and 30 to make it and read it back.
+            Security › Automation. Each request to Notes has its own limit: 10 seconds for the folder list and 30 \
+            for the folder check, both before anything is made, so a slow Notes fails with nothing made; 30 for \
+            the make; and 30 for each request that reads the note back.
             """
     )
 
@@ -679,13 +681,16 @@ struct FolderFacts {
     let homes: [String?]
 }
 
-/// Why a note may not be added to this folder, or nil: Recently Deleted, at the top of its account and named as Notes
-/// names it in any language (a folder of the user's that happens to have such a name is refused too, which is safe);
-/// a smart folder, which shows notes kept elsewhere; one whose notes cannot all be placed; and with `notShared`, one
-/// shared with other people, itself or through a folder it sits in.
+/// Why a note may not be added to this folder, or nil: Recently Deleted, at the top of its account (`DeletedFolderNames`),
+/// and every folder there when its names cannot be read; a smart folder, which shows notes kept elsewhere; one whose
+/// notes cannot all be placed; and with `notShared`, one shared with other people, itself or through a folder it sits in.
 func addRefusal(_ folder: AddFolder, _ facts: FolderFacts, notShared: Bool,
-                deletedNames: Set<String> = recentlyDeletedNames) -> String? {
-    if folder.topLevel && deletedNames.contains(folder.name) {
+                deletedNames: DeletedFolderNames = recentlyDeletedNames) -> String? {
+    if folder.topLevel && deletedNames == .unknown {
+        return "Iris cannot tell Recently Deleted from other folders on this macOS, so adding to a folder at the top of "
+            + "an account is refused; choose a folder inside one. Nothing was created."
+    }
+    if folder.topLevel && deletedNames.mayBe(folder.name) {
         return "\(folder.name) is where Notes keeps deleted notes, and a note added there would be deleted; nothing was created"
     }
     if facts.homes.contains(where: { $0 == nil }) {
@@ -776,7 +781,7 @@ struct AddFolder {
 
 // What `notes add` needs to find the folder, without the notes of every folder that `notes folders` counts.
 // A fixed script: no caller text goes in. The folder ids are asked for again last (see `unshifted`).
-// 10 seconds, as the folder facts: a slow Notes fails here, before anything is made, well inside a tool's 60.
+// 10 seconds: a slow Notes fails here, before anything is made, well inside a tool's 60.
 private let addFoldersScript = """
     tell application "Notes"
         with timeout of 10 seconds
@@ -802,30 +807,59 @@ private func addFolders(allowed: Set<String>?) throws -> [AddFolder] {
         .map { AddFolder(id: ids[$0], name: names[$0], topLevel: accounts.contains(containers[$0])) }
 }
 
-/// What Notes names its Recently Deleted folder, in English and every language of Notes' own table: Notes' scripting
-/// tells it from other folders by nothing else, and Notes can run in a language of its own, whatever the Mac's.
-let recentlyDeletedNames: Set<String> = {
-    let path = "/System/Library/PrivateFrameworks/NotesShared.framework/Versions/A/Resources/Localizable.loctable"
-    let table = FileManager.default.contents(atPath: path)
-        .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
-    return deletedNames(in: table ?? [:])
-}()
+/// How Notes names its Recently Deleted folder, which its scripting tells from other folders by nothing else, in every
+/// language, as Notes can run in one of its own. Unknown when either of Notes' tables cannot be read or names it
+/// nowhere: then no folder at the top of an account can be told from it.
+enum DeletedFolderNames: Equatable {
+    case known(Set<String>)
+    case unknown
 
-/// "Recently Deleted" and its translation in each language of a Notes table, language to key to text.
-func deletedNames(in table: [String: Any]) -> Set<String> {
-    var names: Set<String> = ["Recently Deleted"]
-    for case let strings as [String: Any] in table.values {
-        if let name = strings["Recently Deleted"] as? String { names.insert(name) }
+    /// Whether a folder at the top of its account with this name may be Recently Deleted. A folder of yours with such
+    /// a name is refused too, which is safe.
+    func mayBe(_ name: String) -> Bool {
+        guard case .known(let names) = self else { return true }
+        return names.contains(name)
     }
-    return names
 }
+
+/// The names from both of Notes' tables, each language to key to text. NotesShared's has the folder's name under the
+/// key "Recently Deleted". Notes.app's has no such key, and words it otherwise in some languages ("Suppressions
+/// récentes" beside "Suppr. récentes"): its names are taken from the sentences whose English names Recently Deleted
+/// and that quote one thing only, the folder (a sentence that quotes two also quotes the Notes folder).
+func deletedFolderNames(shared: [String: Any]?, app: [String: Any]?) -> DeletedFolderNames {
+    guard let shared, let app, let english = app["en"] as? [String: Any] else { return .unknown }
+    var fromShared: Set<String> = []
+    for case let strings as [String: Any] in shared.values {
+        if let name = strings["Recently Deleted"] as? String { fromShared.insert(name) }
+    }
+    let keys = english.filter { ($0.value as? String)?.contains("Recently Deleted") == true }.map(\.key)
+    var fromApp: Set<String> = []
+    for case let strings as [String: Any] in app.values {
+        for case let sentence as String in keys.compactMap({ strings[$0] }) {
+            let quoted = sentence.matches(of: #/[«„“"「『‘‚‹]([^«»„“”"「」『』‘’‚‹›]+)[»“”"」』’‘›]/#)
+            if quoted.count == 1 { fromApp.insert(quoted[0].1.trimmingCharacters(in: .whitespaces)) }
+        }
+    }
+    guard fromShared.contains("Recently Deleted"), !fromApp.isEmpty else { return .unknown }
+    return .known(fromShared.union(fromApp))
+}
+
+let recentlyDeletedNames: DeletedFolderNames = {
+    func table(_ path: String) -> [String: Any]? {
+        FileManager.default.contents(atPath: path)
+            .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+    }
+    return deletedFolderNames(
+        shared: table("/System/Library/PrivateFrameworks/NotesShared.framework/Versions/A/Resources/Localizable.loctable"),
+        app: table("/System/Applications/Notes.app/Contents/Resources/Localizable.loctable"))
+}()
 
 // Compiled once per run; the folder id and the HTML arrive as Apple Event parameters of a handler, never as source.
 // Only a folder Notes cannot find answers missing value, and only before anything is made.
 private let addNoteSource = """
     on folderFacts(folderId)
         tell application "Notes"
-            with timeout of 10 seconds
+            with timeout of 30 seconds
                 try
                     set theFolder to folder id folderId
                     set isShared to shared of theFolder
@@ -896,7 +930,13 @@ private func callHandler(_ script: NSAppleScript, _ name: String, _ parameters: 
 @MainActor
 private func folderFacts(_ script: NSAppleScript, _ folderId: String) throws -> FolderFacts? {
     let (result, error) = callHandler(script, "folderFacts", [folderId])
-    if let error { throw notesError(error) }
+    if let error {
+        if (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -1712 {
+            throw IrisError("Notes was slow to answer while Iris checked the folder, and nothing was made; try again "
+                + "once Notes responds")
+        }
+        throw notesError(error)
+    }
     if result.descriptorType == typeType && result.typeCodeValue == missingValue { return nil }
     let parts = items(result)
     guard parts.count == 2 else { throw IrisError("Notes returned \(parts.count) items for a folder, expected 2") }
@@ -916,14 +956,13 @@ private func createNote(_ script: NSAppleScript, in folderId: String, html: Stri
     return id
 }
 
-/// Why the make event failed, in words that ask for nothing to be run again.
+/// Why the make event failed, in Iris's own words and Notes' error number only: Notes' message could ask for a run again.
 func addFailure(_ error: NSDictionary) -> String {
     let number = (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue
-    let message = error[NSAppleScript.errorMessage] as? String ?? ""
     switch number {
     case -1743: return "Iris may not control Notes; \(notesAutomationFix)"
     case -1712: return "Notes did not answer within 30 seconds"
-    default: return "Notes error \(number.map(String.init) ?? "unknown"): \(message.isEmpty ? "no message" : message)"
+    default: return "Notes reported error \(number.map(String.init) ?? "with no number")"
     }
 }
 

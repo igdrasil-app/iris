@@ -255,20 +255,47 @@ final class ScopeTests: XCTestCase {
 
     /// What is refused before the make: Recently Deleted by its name in any language of Notes' table, at the top of an
     /// account only; a smart folder; a folder whose notes cannot all be placed; a shared folder, itself or above.
-    func testAddRefusal() {
-        let names = deletedNames(in: ["de": ["Recently Deleted": "Zuletzt gelöscht"], "ja": ["Other": "x"],
-                                      "fr": ["Recently Deleted": "Suppr. récentes"]])
-        XCTAssertEqual(names, ["Recently Deleted", "Zuletzt gelöscht", "Suppr. récentes"])
-        XCTAssertEqual(deletedNames(in: [:]), ["Recently Deleted"])
+    func testAddRefusal() throws {
+        let shared: [String: Any] = ["en": ["Recently Deleted": "Recently Deleted"], "de": ["Recently Deleted": "Zuletzt gelöscht"],
+                                     "ja": ["Other": "x"], "fr": ["Recently Deleted": "Suppr. récentes"]]
+        let app: [String: Any] = [
+            "en": ["rename": "Can’t rename Recently Deleted folder.", "move": "Deleted notes are moved to the Recently Deleted folder.",
+                   "both": "Unable to rename Notes and Recently Deleted folders.", "other": "Notes"],
+            "fr": ["rename": "Impossible de renommer le dossier Suppressions récentes.",
+                   "move": "Les notes supprimées sont placées dans le dossier «\u{A0}Suppressions récentes\u{A0}».", "other": "Notes"],
+            // Two quoted: the Notes folder is one of them, so neither is taken.
+            "de": ["both": "Die Ordner „Notizen“ und „Zuletzt gelöscht“ können nicht umbenannt werden."],
+        ]
+        let names = deletedFolderNames(shared: shared, app: app)
         let clear = FolderFacts(shared: false, homes: [])
-        for name in ["Recently Deleted", "Zuletzt gelöscht", "Suppr. récentes"] {
+        // Both of Notes' wordings, in a language that need not be this Mac's; only at the top of an account.
+        for name in ["Recently Deleted", "Zuletzt gelöscht", "Suppr. récentes", "Suppressions récentes"] {
             XCTAssertNotNil(addRefusal(AddFolder(id: "f1", name: name, topLevel: true), clear, notShared: false,
                                        deletedNames: names), name)
             XCTAssertNil(addRefusal(AddFolder(id: "f1", name: name, topLevel: false), clear, notShared: false,
                                     deletedNames: names), name)
         }
-        // This Mac's own table names it in languages besides its own.
-        XCTAssertTrue(recentlyDeletedNames.count > 1)
+        for name in ["Notes", "Notizen", "Iris Test", "Dossier"] {
+            XCTAssertNil(addRefusal(AddFolder(id: "f1", name: name, topLevel: true), clear, notShared: false,
+                                    deletedNames: names), name)
+        }
+        // Closed when either table cannot be read or names it nowhere: every folder at the top of an account, none below.
+        for unreadable in [deletedFolderNames(shared: nil, app: app), deletedFolderNames(shared: shared, app: nil),
+                           deletedFolderNames(shared: ["fr": ["Other": "x"]], app: app),
+                           deletedFolderNames(shared: shared, app: ["en": ["other": "Notes"]])] {
+            XCTAssertEqual(unreadable, .unknown)
+            XCTAssertNotNil(addRefusal(AddFolder(id: "f1", name: "Iris Test", topLevel: true), clear, notShared: false,
+                                       deletedNames: unreadable))
+            XCTAssertNil(addRefusal(AddFolder(id: "f1", name: "Iris Test", topLevel: false), clear, notShared: false,
+                                    deletedNames: unreadable))
+        }
+        // This Mac's own tables read, with both French wordings.
+        XCTAssertTrue(recentlyDeletedNames.mayBe("Suppr. récentes"))
+        XCTAssertTrue(recentlyDeletedNames.mayBe("Suppressions récentes"))
+        XCTAssertTrue(recentlyDeletedNames.mayBe("Zuletzt gelöscht"))
+        XCTAssertFalse(recentlyDeletedNames.mayBe("Notizen"))
+        XCTAssertFalse(recentlyDeletedNames.mayBe("Notes"))
+        XCTAssertFalse(recentlyDeletedNames.mayBe("Iris Test"))
         let folder = AddFolder(id: "f1", name: "Iris Test", topLevel: true)
         XCTAssertNil(addRefusal(folder, FolderFacts(shared: false, homes: ["f1", "f1"]), notShared: true))
         let smart = addRefusal(folder, FolderFacts(shared: false, homes: ["f1", "f2"]), notShared: false)
@@ -325,9 +352,12 @@ final class ScopeTests: XCTestCase {
     /// Once the note is sent, no error may invite sending it again: a timeout from Notes included.
     func testUnconfirmedNoteNeverAsksToRunAgain() {
         for number in [-1712, -1743, -1728, -10000] {
-            let reason = addFailure([NSAppleScript.errorNumber: NSNumber(value: number), NSAppleScript.errorMessage: "x"])
+            // Notes' own message never passes through: only its number.
+            let reason = addFailure([NSAppleScript.errorNumber: NSNumber(value: number),
+                                     NSAppleScript.errorMessage: "Notes is busy; run this again"])
             let message = "\(unconfirmedNote(folder: "Iris Test", reason: reason))"
-            XCTAssertFalse(message.contains("run this again"), message)
+            XCTAssertFalse(message.contains("run"), message)
+            XCTAssertFalse(message.contains("busy"), message)
             XCTAssertTrue(message.contains("may have been created"), message)
             XCTAssertTrue(message.contains("before adding it again"), message)
         }
