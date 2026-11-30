@@ -62,4 +62,96 @@ final class ContactTests: XCTestCase {
         XCTAssertEqual(Set(place.keys), ["label", "street", "city", "state", "postalCode", "country"])
         XCTAssertTrue(place["street"] is NSNull)
     }
+
+    func testDuplicates() {
+        let had = ExistingValues(emails: ["Ann@Example.com"], phones: ["+1 (713) 555-0100"],
+                                 addresses: [["1 Main St", "1 Main St, Springfield, US"]])
+        func refusal(email: [String] = [], phone: [String] = [], address: [String] = []) -> String? {
+            duplicateRefusal("Ann", email: email, phone: phone, address: address, existing: had)
+        }
+        // An email ignoring case, a phone by its digits, an address by its street or all its parts.
+        XCTAssertEqual(refusal(email: [" ann@EXAMPLE.com "]), "Ann already has the email ann@EXAMPLE.com; nothing was written")
+        XCTAssertEqual(refusal(phone: ["+1 713 555 0100"]), "Ann already has the phone number +1 713 555 0100; nothing was written")
+        XCTAssertEqual(refusal(address: ["1 main st"])?.hasPrefix("Ann already has the address 1 main st"), true)
+        XCTAssertNotNil(refusal(address: ["1 Main St, Springfield, US"]))
+        // Given twice is refused too, as two of the same would be saved.
+        XCTAssertEqual(refusal(email: ["b@c.d", "B@c.d"]), "the email B@c.d is given twice; nothing was written")
+        XCTAssertNotNil(refusal(phone: ["555 0101", "5550101"]))
+        // New values pass: other digits, a new address, and an email that only shares a part.
+        XCTAssertNil(refusal(email: ["ann@example.org", "nn@example.com"], phone: ["713 555 0100"], address: ["2 Main St"]))
+        XCTAssertNil(duplicateRefusal("x", email: ["a@b.c"], phone: ["1"], address: ["x"], existing: ExistingValues()))
+    }
+
+    func testLinkedPersonFailsClosed() {
+        XCTAssertFalse(isLinkedPerson(requested: "a", unified: "a", containers: 1, cards: 1))
+        // A linked person's own id: no container, two cards. One card's id: it unifies to another id.
+        XCTAssertTrue(isLinkedPerson(requested: "a", unified: "a", containers: 0, cards: 2))
+        XCTAssertTrue(isLinkedPerson(requested: "a", unified: "u", containers: 1, cards: 1))
+        XCTAssertTrue(isLinkedPerson(requested: "a", unified: "a", containers: 1, cards: 2))
+        XCTAssertTrue(isLinkedPerson(requested: "a", unified: "a", containers: 2, cards: 1))
+        XCTAssertTrue(isLinkedPerson(requested: "a", unified: "a", containers: 1, cards: 0))
+    }
+
+    func testSaveFailure() {
+        let note = NSError(domain: NSCocoaErrorDomain, code: 134092, userInfo: [NSLocalizedDescriptionKey: "faulting"])
+        let noteMessage = "Ann has a note, or had one, which Iris cannot read, so Contacts does not let Iris change it; nothing "
+            + "was written — add it in Contacts on the Mac"
+        XCTAssertEqual(saveFailure(note, name: "Ann"), noteMessage)
+        // Wrapped by Contacts, the same.
+        let wrapped = NSError(domain: CNErrorDomain, code: 500, userInfo: [NSUnderlyingErrorKey: note])
+        XCTAssertEqual(saveFailure(wrapped, name: "Ann"), noteMessage)
+        // Anything else: the number only, never Contacts' own text, and nothing written as far as Contacts reports.
+        let other = NSError(domain: CNErrorDomain, code: 200, userInfo: [NSLocalizedDescriptionKey: "try again later"])
+        XCTAssertEqual(saveFailure(other, name: "Ann"),
+                       "Contacts did not save the change to Ann (error 200); nothing was written, as far as Contacts reports")
+        XCTAssertEqual(saveFailure(other, name: nil),
+                       "Contacts did not save the new contact (error 200); nothing was written, as far as Contacts reports")
+        XCTAssertEqual(saveFailure(NSError(domain: NSCocoaErrorDomain, code: 134091), name: "Ann").contains("note"), false)
+    }
+
+    /// Once saved, a failed read names the contact and never invites saving it again.
+    func testReadBackAfterTheSave() throws {
+        for added in [true, false] {
+            XCTAssertThrowsError(try contactReadBack("C1", added: added) { _ in throw IrisError("Contacts did not return the fields asked for; try again") }) { error in
+                let message = "\(error)"
+                XCTAssertTrue(message.contains("C1"), message)
+                XCTAssertTrue(message.contains("again: check with `iris contacts show C1` first"), message)
+                XCTAssertFalse(message.contains("try again"), message)
+            }
+        }
+        let summary = ContactSummary(id: "C1", name: "Ann", givenName: "Ann", familyName: nil, organization: nil, emails: [], phones: [])
+        let detail = ContactDetail(summary: summary, jobTitle: nil, nickname: nil, addresses: [], birthday: nil)
+        XCTAssertEqual(try contactReadBack("C1", added: true) { _ in detail }.summary.id, "C1")
+    }
+
+    func testBirthdayIn() throws {
+        XCTAssertEqual(try birthdayComponents("1990-03-04"), DateComponents(year: 1990, month: 3, day: 4))
+        XCTAssertEqual(try birthdayComponents("--12-25"), DateComponents(month: 12, day: 25))
+        XCTAssertEqual(try birthdayComponents("--02-29"), DateComponents(month: 2, day: 29))
+        XCTAssertEqual(try birthdayComponents("2024-02-29"), DateComponents(year: 2024, month: 2, day: 29))
+        for text in ["2023-02-29", "--02-30", "1990-13-01", "1990-00-10", "1990-1-4", "03-04", "-03-04", "--3-4", "1990-03-04T00:00", ""] {
+            XCTAssertThrowsError(try birthdayComponents(text), text)
+        }
+        // What show prints reads back the same.
+        for text in ["1990-03-04", "--12-25"] {
+            XCTAssertEqual(birthdayText(try birthdayComponents(text)), text)
+        }
+    }
+
+    /// Blank, missing or digit-less values are usage errors (exit 64), before Contacts is asked anything.
+    func testWriteUsage() throws {
+        for arguments in [[], ["--given", " "], ["--family", ""], ["--organization", "\n"], ["--given", "A", "--email", " "],
+                          ["--given", "A", "--phone", "abc"], ["--given", "A", "--birthday", "1990-02-30"]] {
+            XCTAssertThrowsError(try ContactAdd.parse(arguments), "\(arguments)") { error in
+                XCTAssertEqual(ContactAdd.exitCode(for: error).rawValue, 64, "\(arguments)")
+            }
+        }
+        XCTAssertEqual(try ContactAdd.parse(["--organization", "Acme", "--birthday=--03-04"]).birthday, "--03-04")
+        for arguments in [["C1"], ["C1", "--address", " "], ["C1", "--phone", "-"]] {
+            XCTAssertThrowsError(try ContactAppend.parse(arguments), "\(arguments)") { error in
+                XCTAssertEqual(ContactAppend.exitCode(for: error).rawValue, 64, "\(arguments)")
+            }
+        }
+        XCTAssertEqual(try ContactAppend.parse(["C1", "--email", "a@b.c", "--email", "d@e.f"]).email, ["a@b.c", "d@e.f"])
+    }
 }

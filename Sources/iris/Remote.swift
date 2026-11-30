@@ -175,7 +175,7 @@ func accessWord(_ kind: ScopeKind, _ file: ScopeFile) -> String {
     case .calendars: file.calendars?.isEmpty == true ? "none" : file.writes ? "read and write" : "read"
     case .folders: file.folders?.isEmpty == true ? "none" : file.noteWrites ? "read and write" : "read"
     case .lists: file.lists?.isEmpty == true ? "none" : file.reminderWrites ? "read and write" : "read"
-    case .contacts: file.contacts ? "read" : "none"
+    case .contacts: !file.contacts ? "none" : file.contactWrites ? "read and write" : "read"
     }
 }
 
@@ -212,6 +212,7 @@ private func writesCounted(_ file: ScopeFile) -> String? {
     if file.writes { kinds.append("calendar") }
     if file.reminderWrites { kinds.append("reminder") }
     if file.noteWrites { kinds.append("note") }
+    if file.contactWrites { kinds.append("contact") }
     guard let last = kinds.popLast() else { return nil }
     return kinds.isEmpty ? "\(last) writes" : kinds.joined(separator: ", ") + " and \(last) writes together"
 }

@@ -437,12 +437,12 @@ private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
     return (try? listWithoutAsking(arguments)).flatMap { shareItems(kind, $0) }
 }
 
-/// The alert when Contacts access is refused from the menu. A held Read Only shared nothing; asked from a Contacts
+/// The alert when Contacts access is refused from the menu. A held Read Only or Read & Write shared nothing; asked from a Contacts
 /// that is shared, it stays shared, which the alert says only while no Contacts tick came since and the file still
 /// shares them.
 func contactsRefusedText(held: Bool, unchanged: Bool, shared: Bool) -> String {
     let allow = "To allow it, turn Iris on under System Settings › Privacy & Security › Contacts"
-    if held { return "Nothing was shared. \(allow), then choose Read Only for Contacts again." }
+    if held { return "Nothing was shared. \(allow), then choose Read Only or Read & Write for Contacts again." }
     guard unchanged && shared else { return "\(allow)." }
     return "Contacts stay shared, but cannot be read until Iris is given access. \(allow). To stop sharing them, "
         + "choose Off in the Contacts menu."
@@ -613,7 +613,7 @@ enum ShareEntry: Equatable {
     case loading
 }
 
-/// A row's submenu: Off, Read Only and, but for Contacts, Read & Write, one of them ticked; then a line
+/// A row's submenu: Off, Read Only and Read & Write, one of them ticked; then a line
 /// that says which items, opening `items`: while the app shares something, and while it is off with entries it
 /// shared before remembered, which Read Only may find it cannot share again. Contacts, shared whole, has no such line. A file that cannot be read offers only its
 /// problem, never a tick that would write over it.
@@ -640,18 +640,18 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
     case .calendars: file.writes
     case .lists: file.reminderWrites
     case .folders: file.noteWrites
-    case .contacts: false
+    case .contacts: file.contactWrites
     }
     // As the system's radio items: choosing the one ticked changes nothing.
-    let levels: [ShareLevel] = kind == .contacts ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
+    let levels: [ShareLevel] = [.off, .readOnly, .readWrite]
     let choices = levels.map { level in
         let on = switch level {
         case .off: !shared
         case .readOnly: shared && !writes
         case .readWrite: shared && writes
         }
-        // Contacts never asked: Read Only asks first, here, so no remote call ever has to.
-        if kind == .contacts, level == .readOnly, case .ask(let action) = source {
+        // Contacts never asked: Read Only and Read & Write ask first, here, so no remote call ever has to.
+        if kind == .contacts, level != .off, case .ask(let action) = source {
             return ShareEntry.choice(level.title, on: on, .askThen(action, .access(kind, level)))
         }
         return ShareEntry.choice(level.title, on: on, .tick(.access(kind, level)))

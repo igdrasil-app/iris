@@ -5,8 +5,8 @@ import Foundation
 struct ContactsCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "contacts",
-        abstract: "Apple Contacts, read only: find contacts and show one.",
-        subcommands: [ContactSearch.self, ContactShow.self]
+        abstract: "Apple Contacts: find contacts, show one, add one, and add emails, phones and addresses to one. Never replaces or deletes.",
+        subcommands: [ContactSearch.self, ContactShow.self, ContactAdd.self, ContactAppend.self]
     )
 }
 
@@ -100,6 +100,281 @@ struct ContactShow: AsyncParsableCommand {
     }
 }
 
+private let writesNote = """
+    Iris only adds: a new contact, or new values on one. It never replaces, removes or deletes anything in Contacts. \
+    Emails, phones and addresses are saved with no label (label null). An address is one line of text, kept as the \
+    street with the other parts empty: Iris does not split it into city, postal code and country.
+    """
+
+struct ContactAdd: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "add",
+        abstract: "Add a contact. Prints it as `iris contacts show` does.",
+        discussion: """
+            At least one of --given, --family and --organization, not blank. Saved in the default account, as \
+            Contacts sets it (Settings › General › Default Account). A year-less birthday starts with --, so it is \
+            given with =: --birthday=--03-04.
+
+            \(writesNote)
+
+            Once the contact is saved, an error says so and names it: check with `iris contacts search` before adding \
+            it again, never add it again blindly.
+
+            \(accessNote)
+            """
+    )
+
+    @Option(help: "Given (first) name.")
+    var given: String?
+
+    @Option(help: "Family (last) name.")
+    var family: String?
+
+    @Option(help: "Company or organization; a card with only this is a company card.")
+    var organization: String?
+
+    @Option(help: "An email address. Repeat for more.")
+    var email: [String] = []
+
+    @Option(help: "A phone number, best with + and its country code. Repeat for more.")
+    var phone: [String] = []
+
+    @Option(help: "A postal address as one line of text, kept as the street. Repeat for more.")
+    var address: [String] = []
+
+    @Option(help: "YYYY-MM-DD, or --MM-DD without a year (written --birthday=--MM-DD).")
+    var birthday: String?
+
+    @Flag(help: neverAskHelp)
+    var neverAsk = false
+
+    func validate() throws {
+        if [given, family, organization].allSatisfy({ nonEmpty($0 ?? "") == nil }) {
+            throw ValidationError("give at least one of --given, --family and --organization, not blank")
+        }
+        try checkValues(email: email, phone: phone, address: address)
+        if let birthday { _ = try birthdayComponents(birthday) }
+    }
+
+    func run() async throws {
+        let store = try await grantedContactStore(neverAsk: neverAsk)
+        let contact = CNMutableContact()
+        contact.givenName = given ?? ""
+        contact.familyName = family ?? ""
+        contact.organizationName = organization ?? ""
+        appendValues(to: contact, email: email, phone: phone, address: address)
+        if let birthday { contact.birthday = try birthdayComponents(birthday) }
+        let save = CNSaveRequest()
+        save.add(contact, toContainerWithIdentifier: nil)
+        do {
+            try store.execute(save)
+        } catch {
+            throw IrisError(saveFailure(error as NSError, name: nil))
+        }
+        // From here on the contact exists: no error may invite adding it again.
+        let id = contact.identifier
+        try emit(try contactReadBack(id, added: true) { try ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys)) })
+    }
+}
+
+struct ContactAppend: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "append",
+        abstract: "Add emails, phone numbers or postal addresses to a contact. Prints it as `iris contacts show` does.",
+        discussion: """
+            At least one value. Refused, with nothing written: a value the contact already has, named in the error \
+            (an email compared ignoring case, a phone number by its digits, an address by its text, against the \
+            street or all of its parts joined with ", "), or one given twice; a person whose cards in several \
+            accounts are linked as one, since a change goes to every card. Contacts itself can refuse a contact with \
+            a note, or that once had one (error 134092), with nothing written: the error says so; add the values in \
+            Contacts on the Mac.
+
+            \(writesNote)
+
+            Once the values are saved, an error says so: check with `iris contacts show` before adding them again, \
+            never add them again blindly.
+
+            \(accessNote)
+            """
+    )
+
+    @Argument(help: "Contact id, from `iris contacts search`.")
+    var id: String
+
+    @Option(help: "An email address to add. Repeat for more.")
+    var email: [String] = []
+
+    @Option(help: "A phone number to add, best with + and its country code. Repeat for more.")
+    var phone: [String] = []
+
+    @Option(help: "A postal address to add, as one line of text, kept as the street. Repeat for more.")
+    var address: [String] = []
+
+    @Flag(help: neverAskHelp)
+    var neverAsk = false
+
+    func validate() throws {
+        if email.isEmpty && phone.isEmpty && address.isEmpty {
+            throw ValidationError("give at least one --email, --phone or --address")
+        }
+        try checkValues(email: email, phone: phone, address: address)
+    }
+
+    func run() async throws {
+        let store = try await grantedContactStore(neverAsk: neverAsk)
+        let contact: CNContact
+        do {
+            contact = try store.unifiedContact(withIdentifier: id, keysToFetch: contactAppendKeys)
+        } catch let error as CNError where error.code == .recordDoesNotExist || error.code == .recordIdentifierInvalid {
+            throw IrisError("no contact with id \(id); see `iris contacts search`")
+        }
+        guard contact.areKeysAvailable(contactAppendKeys) else {
+            throw IrisError("Contacts did not return the fields asked for; nothing was written")
+        }
+        let name = nonEmpty(CNContactFormatter.string(from: contact, style: .fullName) ?? "")
+            ?? nonEmpty(contact.organizationName) ?? "the contact \(id)"
+        let containers = try store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).count
+        let cards = try separateCards(store, id)
+        if isLinkedPerson(requested: id, unified: contact.identifier, containers: containers, cards: cards) {
+            throw IrisError("\(name) is one person across several accounts (linked cards); Iris does not change linked "
+                + "contacts, so nothing was written — change it in Contacts on the Mac")
+        }
+        let existing = ExistingValues(
+            emails: contact.emailAddresses.map { $0.value as String },
+            phones: contact.phoneNumbers.map { $0.value.stringValue },
+            addresses: contact.postalAddresses.map { address in
+                let parts = [address.value.street, address.value.city, address.value.state,
+                             address.value.postalCode, address.value.country]
+                return [address.value.street, parts.compactMap { nonEmpty($0) }.joined(separator: ", ")]
+            })
+        if let refusal = duplicateRefusal(name, email: email, phone: phone, address: address, existing: existing) {
+            throw IrisError(refusal)
+        }
+        guard let changed = contact.mutableCopy() as? CNMutableContact else {
+            throw IrisError("Contacts could not copy \(name) to change it; nothing was written")
+        }
+        appendValues(to: changed, email: email, phone: phone, address: address)
+        let save = CNSaveRequest()
+        save.update(changed)
+        do {
+            try store.execute(save)
+        } catch {
+            throw IrisError(saveFailure(error as NSError, name: name))
+        }
+        try emit(try contactReadBack(id, added: false) { try ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys)) })
+    }
+}
+
+/// The cards Contacts keeps for this id, not unified: one for a contact in one account.
+private func separateCards(_ store: CNContactStore, _ id: String) throws -> Int {
+    let request = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
+    request.predicate = CNContact.predicateForContacts(withIdentifiers: [id])
+    request.unifyResults = false
+    var cards = 0
+    try store.enumerateContacts(with: request) { _, _ in cards += 1 }
+    return cards
+}
+
+/// Whether a change through this id could reach more than one card: the id names one card of a linked person, the
+/// card's account cannot be found (a linked person's own id has none), or the id stands for several cards. Fails
+/// closed: only one card in one account, under the id given, may be changed.
+func isLinkedPerson(requested: String, unified: String, containers: Int, cards: Int) -> Bool {
+    unified != requested || containers != 1 || cards != 1
+}
+
+/// Every value a contact already has, as `duplicateRefusal` compares them: each address as its street and as all
+/// its parts joined.
+struct ExistingValues {
+    var emails: [String] = []
+    var phones: [String] = []
+    var addresses: [[String]] = []
+}
+
+/// The refusal for the first new value the contact already has, or that is given twice, naming it; nil when none.
+/// An email is compared ignoring case, a phone number by its digits, an address by its text ignoring case.
+func duplicateRefusal(_ name: String, email: [String], phone: [String], address: [String], existing: ExistingValues) -> String? {
+    func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    func first(_ noun: String, _ values: [String], _ had: [String], _ key: (String) -> String) -> String? {
+        let had = Set(had.map(key).filter { !$0.isEmpty })
+        var given = Set<String>()
+        for value in values {
+            if had.contains(key(value)) { return "\(name) already has the \(noun) \(trimmed(value)); nothing was written" }
+            if !given.insert(key(value)).inserted { return "the \(noun) \(trimmed(value)) is given twice; nothing was written" }
+        }
+        return nil
+    }
+    return first("email", email, existing.emails) { trimmed($0).lowercased() }
+        ?? first("phone number", phone, existing.phones, phoneDigits)
+        ?? first("address", address, existing.addresses.flatMap { $0 }) { trimmed($0).lowercased() }
+}
+
+func phoneDigits(_ text: String) -> String {
+    String(text.filter { ("0"..."9").contains($0) })
+}
+
+/// What Contacts' refusal to save means, never its own text: nothing was written, as far as Contacts reports. Error
+/// 134092 is the store failing to read a note Iris may not read: a card that has a note, or had one.
+func saveFailure(_ error: NSError, name: String?) -> String {
+    let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+    let noteFault = [error, underlying].contains { $0?.domain == NSCocoaErrorDomain && $0?.code == 134092 }
+    if noteFault, let name {
+        return "\(name) has a note, or had one, which Iris cannot read, so Contacts does not let Iris change it; nothing "
+            + "was written — add it in Contacts on the Mac"
+    }
+    let what = name.map { "the change to \($0)" } ?? "the new contact"
+    return "Contacts did not save \(what) (error \(error.code)); nothing was written, as far as Contacts reports"
+}
+
+/// The contact as show prints it, once saved. Any failure here comes after the save: the error says it was saved and
+/// not to save it again, never to try again.
+func contactReadBack(_ id: String, added: Bool, read: (String) throws -> ContactDetail) throws -> ContactDetail {
+    do {
+        return try read(id)
+    } catch {
+        let what = added ? "the contact \(id) was added" : "the values were added to the contact \(id)"
+        throw IrisError("\(what) but could not be read back; do not add \(added ? "it" : "them") again: check with "
+            + "`iris contacts show \(id)` first")
+    }
+}
+
+/// Values must not be blank, and a phone number needs a digit, or two numbers without any would read as the same.
+private func checkValues(email: [String], phone: [String], address: [String]) throws {
+    for (option, values) in [("--email", email), ("--phone", phone), ("--address", address)] {
+        if values.contains(where: { nonEmpty($0) == nil }) { throw ValidationError("\(option) must not be blank") }
+    }
+    if phone.contains(where: { phoneDigits($0).isEmpty }) { throw ValidationError("--phone needs at least one digit") }
+}
+
+/// The values as new entries without a label, after any the contact has.
+private func appendValues(to contact: CNMutableContact, email: [String], phone: [String], address: [String]) {
+    func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    contact.emailAddresses += email.map { CNLabeledValue(label: nil, value: trimmed($0) as NSString) }
+    contact.phoneNumbers += phone.map { CNLabeledValue(label: nil, value: CNPhoneNumber(stringValue: trimmed($0))) }
+    contact.postalAddresses += address.map { text in
+        let postal = CNMutablePostalAddress()
+        postal.street = trimmed(text)
+        return CNLabeledValue(label: nil, value: postal as CNPostalAddress)
+    }
+}
+
+/// YYYY-MM-DD, or --MM-DD without a year, as a real day: 29 February only in a leap year, or without one.
+func birthdayComponents(_ text: String) throws -> DateComponents {
+    let match = text.wholeMatch(of: #/(\d{4}|-)-(\d{2})-(\d{2})/#)
+    guard let match, let month = Int(match.2), let day = Int(match.3) else {
+        throw ValidationError("--birthday must be YYYY-MM-DD, or --MM-DD without a year")
+    }
+    let year = Int(match.1)
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC")!
+    // Without a year, a leap year stands in, so 29 February is a day.
+    let date = calendar.date(from: DateComponents(year: year ?? 2000, month: month, day: day))
+    guard (1...12).contains(month), (1...31).contains(day), let date,
+          calendar.component(.month, from: date) == month, calendar.component(.day, from: date) == day else {
+        throw ValidationError("--birthday \(text) is not a day")
+    }
+    return year.map { DateComponents(year: $0, month: month, day: day) } ?? DateComponents(month: month, day: day)
+}
+
 /// What a search query is matched against.
 enum ContactQuery: Equatable {
     case email(String)
@@ -133,6 +408,15 @@ private let contactShowKeys: [CNKeyDescriptor] = contactSearchKeys + [
     CNContactNicknameKey as CNKeyDescriptor,
     CNContactPostalAddressesKey as CNKeyDescriptor,
     CNContactBirthdayKey as CNKeyDescriptor,
+]
+
+// What append reads (the name for its messages, the values it compares) and writes (the values it adds to).
+private let contactAppendKeys: [CNKeyDescriptor] = [
+    CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+    CNContactOrganizationNameKey as CNKeyDescriptor,
+    CNContactEmailAddressesKey as CNKeyDescriptor,
+    CNContactPhoneNumbersKey as CNKeyDescriptor,
+    CNContactPostalAddressesKey as CNKeyDescriptor,
 ]
 
 struct LabeledText: Encodable, Equatable {
@@ -284,7 +568,7 @@ func contactsPermission() -> String {
     }
 }
 
-let contactsNotAsked = "Iris has not been given Contacts access yet; open the Iris menu on the Mac and, under Contacts, choose Read Only or Allow Contacts Access…"
+let contactsNotAsked = "Iris has not been given Contacts access yet; open the Iris menu on the Mac and, under Contacts, choose Read Only, Read & Write or Allow Contacts Access…"
 private let contactsDenied = "contacts access denied; allow Iris under System Settings › Privacy & Security › Contacts"
 private let contactsRestricted = "contacts access is restricted by this Mac's administrator, so Iris cannot read contacts"
 

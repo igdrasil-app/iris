@@ -623,10 +623,15 @@ final class MenuTests: XCTestCase {
             XCTAssertEqual(menuModel(on, permissions(status), scopeFile: offFile).rows[3],
                            AppRow(title: "Contacts", detail: "Needs Access", problem: true, action: fix))
         }
-        // Off and never asked: no problem; Read Only asks, and carries the tick to make once access is given.
+        // Off and never asked: no problem; Read Only and Read & Write ask, and carry the tick to make once access is given.
         XCTAssertEqual(menuModel(on, permissions(.notDetermined), scopeFile: offFile).rows, menuModel(on, fine, scopeFile: offFile).rows)
         XCTAssertEqual(actions(shareMenu(.contacts, offFile, .ask(.askContacts)).choices),
-                       [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly))])
+                       [.tick(.access(.contacts, .off)), .askThen(.askContacts, .access(.contacts, .readOnly)),
+                        .askThen(.askContacts, .access(.contacts, .readWrite))])
+        // Shared with writes and without access: still only Off and the fix.
+        let writableFile = ScopeFileState.file(ScopeFile(calendars: [], folders: [], contacts: true, contactWrites: true))
+        XCTAssertEqual(actions(shareMenu(.contacts, writableFile, .ask(.askContacts)).choices),
+                       [.tick(.access(.contacts, .off)), .ask(.askContacts)])
         // Given access, the row says what the check found, as the others do.
         XCTAssertEqual(menuModel(on, fine, scopeFile: sharedFile).rows[3].detail, "Read Only")
     }
@@ -672,15 +677,19 @@ final class MenuTests: XCTestCase {
         // Given access, nothing to list or ask: the menu never lists Contacts.
         XCTAssertEqual(shareSource(.contacts, Permissions(calendar: .denied, reminders: .denied, notes: "denied", contacts: .authorized), nil), .listed([]))
         let off = shareMenu(.contacts, .missing, .listed([]))
-        XCTAssertEqual(lines(off.choices), ["✓ Off", "  Read Only"])
-        XCTAssertEqual(actions(off.choices), [.tick(.access(.contacts, .off)), .tick(.access(.contacts, .readOnly))])
+        XCTAssertEqual(lines(off.choices), ["✓ Off", "  Read Only", "  Read & Write"])
+        XCTAssertEqual(actions(off.choices), [.tick(.access(.contacts, .off)), .tick(.access(.contacts, .readOnly)),
+                                              .tick(.access(.contacts, .readWrite))])
         XCTAssertNil(off.which)
         XCTAssertEqual(off.items, [])
         // Even with something remembered for it, which is never written: no Choose line.
         XCTAssertNil(shareMenu(.contacts, .file(ScopeFile(calendars: [], folders: [])), .listed([]), remembered: .entries([])).which)
         let on = shareMenu(.contacts, .file(ScopeFile(calendars: [], folders: [], contacts: true)), .listed([]))
-        XCTAssertEqual(lines(on.choices), ["  Off", "✓ Read Only"])
+        XCTAssertEqual(lines(on.choices), ["  Off", "✓ Read Only", "  Read & Write"])
         XCTAssertNil(on.which)
+        let writable = shareMenu(.contacts, .file(ScopeFile(calendars: [], folders: [], contacts: true, contactWrites: true)), .listed([]))
+        XCTAssertEqual(lines(writable.choices), ["  Off", "  Read Only", "✓ Read & Write"])
+        XCTAssertNil(writable.which)
         XCTAssertEqual(shareMenu(.contacts, .broken("x"), .listed([])).choices.count, 1)
     }
 
@@ -815,11 +824,11 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(described(items.itemMenus[0]), ["  All Calendars", "---", "(  Loading…)"])
         XCTAssertEqual(described(items.shares[1]), ["✓ Off", "  Read Only", "  Read & Write"])
         XCTAssertEqual(described(items.shares[2]), ["✓ Off", "  Read Only", "  Read & Write"])
-        // Contacts, shared whole: Off and Read Only, and no line of items, off or on.
+        // Contacts, shared whole: Off, Read Only and Read & Write, and no line of items, off or on.
         XCTAssertTrue(items.rows[3].submenu === items.shares[3])
-        XCTAssertEqual(described(items.shares[3]), ["✓ Off", "  Read Only"])
+        XCTAssertEqual(described(items.shares[3]), ["✓ Off", "  Read Only", "  Read & Write"])
         show(.file(ScopeFile(calendars: ["c1"], folders: [], contacts: true)), .loading)
-        XCTAssertEqual(described(items.shares[3]), ["  Off", "✓ Read Only"])
+        XCTAssertEqual(described(items.shares[3]), ["  Off", "✓ Read Only", "  Read & Write"])
         let readOnly = items.shares[3].items[1]
         _ = (readOnly.target as? NSObject)?.perform(readOnly.action, with: readOnly)
         XCTAssertEqual(actions.shared, [.tick(.access(.contacts, .readOnly))])

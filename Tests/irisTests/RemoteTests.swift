@@ -34,9 +34,13 @@ final class RemoteTests: XCTestCase {
                 XCTAssertEqual(accessWord(.calendars, file), "none")
             }
         }
-        // Contacts: read when shared, none when not; no writes reach them.
+        // Contacts: read when shared, none when not, read and write only with their own writes; no other writes reach them.
         XCTAssertEqual(accessWord(.contacts, ScopeFile(calendars: nil, folders: nil, lists: nil, writes: true, reminderWrites: true)), "none")
         XCTAssertEqual(accessWord(.contacts, ScopeFile(calendars: [], folders: [], contacts: true)), "read")
+        XCTAssertEqual(accessWord(.contacts, ScopeFile(calendars: nil, folders: nil, lists: nil, writes: true, reminderWrites: true,
+                                                       noteWrites: true, contacts: true)), "read")
+        XCTAssertEqual(accessWord(.contacts, ScopeFile(calendars: [], folders: [], contacts: true, contactWrites: true)), "read and write")
+        XCTAssertEqual(accessWord(.folders, ScopeFile(calendars: [], folders: nil, contacts: true, contactWrites: true)), "read")
         XCTAssertEqual(accessWord(.calendars, ScopeFile(calendars: [], folders: [], contacts: true)), "none")
         // Reminder writes do not reach calendars.
         XCTAssertEqual(accessWord(.calendars, ScopeFile(calendars: named, folders: [], lists: named, reminderWrites: true)), "read")
@@ -111,6 +115,21 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    // Contact writes in the status, from the file alone.
+    func testContactWritesStatus() throws {
+        let folder = NSTemporaryDirectory() + "iris-status-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/http-scope"
+        for (writes, counted) in [(false, "contact writes"), (true, "calendar and contact writes together")] {
+            try writeScopeFile(ScopeFile(calendars: [], folders: [], writes: writes, contacts: true, contactWrites: true), to: path)
+            let state = try remoteState(scopePath: path, tokenPath: folder + "/no-token")
+            XCTAssertEqual(state.usable, true)
+            XCTAssertEqual(state.contacts, AppAccess(access: "read and write", items: .all))
+            XCTAssertEqual(state.writesCounted, counted)
+            XCTAssertEqual(state.tools.map { Set($0).isSuperset(of: httpContactWriteToolNames + ["write_budget"]) }, true)
+        }
+    }
+
     // Note writes in the status: folders "all" and no lists, so nothing is looked up.
     func testNoteWritesStatus() throws {
         let folder = NSTemporaryDirectory() + "iris-status-" + UUID().uuidString
@@ -131,7 +150,7 @@ final class RemoteTests: XCTestCase {
     func testRemoteIsNoTool() throws {
         XCTAssertFalse(tools.contains { $0.command.first == "remote" })
         let everything = HTTPScope(calendars: nil, folders: nil, lists: nil, writes: true, sharedEvents: true, reminderWrites: true,
-                                   noteWrites: true)
+                                   noteWrites: true, contacts: true, contactWrites: true)
         XCTAssertFalse(try httpOffering(everything).contains { $0.command.first == "remote" })
     }
 }
