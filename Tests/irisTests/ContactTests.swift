@@ -106,6 +106,9 @@ final class ContactTests: XCTestCase {
         XCTAssertTrue(samePhone("555 0139", "5550139"))
         XCTAssertTrue(samePhone("123", "1-2-3"))
         XCTAssertFalse(samePhone("+1 713 555 0100", "+1 713 555 0101"))
+        // Codex: the same last 9 digits are not the same number.
+        XCTAssertFalse(samePhone("+1 213 555 0100", "+1 713 555 0100"))
+        XCTAssertFalse(samePhone("213 555 0100", "+1 713 555 0100"))
         XCTAssertFalse(samePhone("abc", "def"))
     }
 

@@ -112,7 +112,7 @@ struct ContactAdd: AsyncParsableCommand {
         abstract: "Add a contact. Prints it as `iris contacts show` does.",
         discussion: """
             At least one of --given, --family and --organization, not blank, each one line. A value given twice is \
-            refused (an email compared ignoring case, a phone number by its digits, or by its last 9 when both have at least 9, so with or without its country code or trunk 0, an address by its text). Saved in the default account, as \
+            refused (an email compared ignoring case, a phone number by its digits, with or without a country code of 1 to 3 digits or one trunk 0 or 8 (at least 8 digits matching), an address by its text). Saved in the default account, as \
             Contacts sets it (Settings › General › Default Account). A year-less birthday starts with --, so it is \
             given with =: --birthday=--03-04.
 
@@ -189,7 +189,7 @@ struct ContactAppend: AsyncParsableCommand {
         abstract: "Add emails, phone numbers or postal addresses to a contact. Prints it as `iris contacts show` does.",
         discussion: """
             At least one value. Refused, with nothing written: a value the contact already has, named in the error \
-            (an email compared ignoring case, a phone number by its digits, or by its last 9 when both have at least 9, so with or without its country code or trunk 0, an address by its text, against the \
+            (an email compared ignoring case, a phone number by its digits, with or without a country code of 1 to 3 digits or one trunk 0 or 8 (at least 8 digits matching), an address by its text, against the \
             street or all of its parts joined with ", "), or one given twice; a person whose cards in several \
             accounts are linked as one, since a change goes to every card. Contacts itself refuses a contact that has \
             a note (error 134092), with nothing written: the error says so; add the values in Contacts on the Mac.
@@ -370,13 +370,22 @@ func duplicateRefusal(_ name: String, email: [String], phone: [String], address:
         ?? first("address", address, existing.addresses.flatMap { $0 }, sameText)
 }
 
-/// The same number by its digits; with at least 9 digits each, by the last 9, so a number with its country code and
-/// one with a trunk prefix (020 7946 0958, +44 20 7946 0958) match.
+/// The same number by its digits, with or without a country code or a trunk prefix (020 7946 0958, +44 20 7946 0958).
 func samePhone(_ a: String, _ b: String) -> Bool {
     let (x, y) = (phoneDigits(a), phoneDigits(b))
     if x.isEmpty || y.isEmpty { return false }
-    if x.count >= 9 && y.count >= 9 { return x.suffix(9) == y.suffix(9) }
-    return x == y
+    if x == y { return true }
+    // The longer may carry a country code (1 to 3 digits) the shorter leaves out, and the shorter may carry one
+    // trunk prefix (0, or 8 as in Kazakhstan) instead; at least 8 digits must match, so a local 7-digit number
+    // never matches a full one, and numbers that differ only in their area code never match.
+    // Both ways round: with a trunk prefix the two can have the same number of digits (8 701 …, +7 701 …).
+    for (long, short) in [(x, y), (y, x)] {
+        for national in [short] + (short.first == "0" || short.first == "8" ? [String(short.dropFirst())] : []) {
+            let extra = long.count - national.count
+            if national.count >= 8, (1...3).contains(extra), long.hasSuffix(national) { return true }
+        }
+    }
+    return false
 }
 
 private func trimmed(_ text: String) -> String {

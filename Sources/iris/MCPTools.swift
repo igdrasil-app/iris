@@ -327,7 +327,7 @@ let tools: [Tool] = [
 
     // Over HTTP only when the scope file also says "contactWrites": true.
     Tool(name: "add_contact",
-         description: "Add an Apple Contact, in the default account. Returns it as show_contact shows it. At least one of given, family and organization. A value given twice is refused (an email ignoring case, a phone number by its digits, or by its last 9 when both have at least 9, so with or without its country code or trunk 0). Emails, phones and addresses get no label; an address is one line of text, kept as the street. An error that says the contact was added means: check with contacts before adding it again. Iris never replaces, removes or deletes anything in Contacts.",
+         description: "Add an Apple Contact, in the default account. Returns it as show_contact shows it. At least one of given, family and organization. A value given twice is refused (an email ignoring case, a phone number by its digits, with or without a country code of 1 to 3 digits or one trunk 0 or 8 (at least 8 digits matching)). Emails, phones and addresses get no label; an address is one line of text, kept as the street. An error that says the contact was added means: check with contacts before adding it again. Iris never replaces, removes or deletes anything in Contacts.",
          command: ["contacts", "add"], scope: .contacts, parameters: [
         Parameter(name: "given", kind: .string, description: "Given (first) name."),
         Parameter(name: "family", kind: .string, description: "Family (last) name."),
@@ -340,7 +340,7 @@ let tools: [Tool] = [
     ]),
 
     Tool(name: "append_contact",
-         description: "Add emails, phone numbers or postal addresses to an Apple Contact, after the ones it has; at least one value. Returns it as show_contact shows it. Refused, with nothing written: a value it already has (an email ignoring case, a phone number by its digits, or by its last 9 when both have at least 9, so with or without its country code or trunk 0, an address by its text) or one given twice, named in the error; a person whose cards in several accounts are linked. Contacts itself refuses a contact that has a note, with nothing written; the error says so. An error that says the values were added means: check with show_contact before adding them again. Iris never replaces, removes or deletes anything in Contacts.",
+         description: "Add emails, phone numbers or postal addresses to an Apple Contact, after the ones it has; at least one value. Returns it as show_contact shows it. Refused, with nothing written: a value it already has (an email ignoring case, a phone number by its digits, with or without a country code of 1 to 3 digits or one trunk 0 or 8 (at least 8 digits matching), an address by its text) or one given twice, named in the error; a person whose cards in several accounts are linked. Contacts itself refuses a contact that has a note, with nothing written; the error says so. An error that says the values were added means: check with show_contact before adding them again. Iris never replaces, removes or deletes anything in Contacts.",
          command: ["contacts", "append"], scope: .contacts, parameters: [
         Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
         Parameter(name: "emails", kind: .strings, description: "Email addresses to add.", flag: "email"),
