@@ -249,6 +249,38 @@ final class ScopeTests: XCTestCase {
         }
     }
 
+    /// After the make: a read that fails, in words that ask for a run again, never passes them on; a note kept
+    /// elsewhere is named only without a scope.
+    func testReadBackNeverAsksToRunAgain() throws {
+        let folder = AddFolder(id: "f1", name: "Iris Test", topLevel: true)
+        let id = "x-coredata://00000000-0000-0000-0000-000000000000/ICNote/p1"
+        func note(_ folderId: String?) -> NoteDetail {
+            NoteDetail(id: id, title: "T", folder: folderId == nil ? nil : "Elsewhere", folderId: folderId, account: nil,
+                       created: "", modified: "", locked: false, shared: false, body: "", showsHtml: false, html: nil,
+                       attachments: [])
+        }
+        for scoped in [false, true] {
+            let failing = ["Notes changed while the note was read; run again",
+                           "Notes did not answer in time; if a permission dialog was open, answer it and run this again"]
+            for text in failing {
+                XCTAssertThrowsError(try readBack(id, in: folder, scoped: scoped) { _ in throw IrisError(text) }) { error in
+                    let message = "\(error)"
+                    XCTAssertFalse(message.contains("run"), message)
+                    XCTAssertTrue(message.contains(id) && message.contains("do not create it again"), message)
+                }
+            }
+            for elsewhere in ["f2", nil] {
+                XCTAssertThrowsError(try readBack(id, in: folder, scoped: scoped) { _ in note(elsewhere) }) { error in
+                    let message = "\(error)"
+                    XCTAssertEqual(message.contains(id), !scoped, message)
+                    XCTAssertFalse(scoped && message.contains("f2"), message)
+                    XCTAssertTrue(message.contains("do not create it again"), message)
+                }
+            }
+            XCTAssertEqual(try readBack(id, in: folder, scoped: scoped) { _ in note("f1") }.id, id)
+        }
+    }
+
     /// Once the note is sent, no error may invite sending it again: a timeout from Notes included.
     func testUnconfirmedNoteNeverAsksToRunAgain() {
         for number in [-1712, -1743, -1728, -10000] {

@@ -608,9 +608,10 @@ struct NoteAdd: AsyncParsableCommand {
             note per line of the text, an empty line kept. The text is stored as written: Iris escapes it, so \
             HTML or markup in it is shown as typed, never as formatting; a tab becomes four spaces, as Notes \
             keeps no tabs. --folder must name one folder: a name several folders share is refused, so give the \
-            id from `iris notes folders`. Refused, with nothing created: Recently Deleted, and a smart folder \
-            that shows notes (an empty one cannot be told from a folder and is not refused); with --not-shared, \
-            a folder shared with other people. Existing notes are never changed, added to or deleted.
+            id from `iris notes folders`. Refused, with nothing created: Recently Deleted; a smart folder (one \
+            that shows notes by Iris, an empty one by Notes itself, whose error then reads as an unconfirmed \
+            note); a folder of an account other than iCloud or On My Mac; and with --not-shared, a folder shared \
+            with other people. Existing notes are never changed, added to or deleted.
 
             Once the note is sent to Notes, an error says whether it may have been created: then check the \
             notes in that folder (`iris notes list --folder`) before adding it again, never add it again blindly.
@@ -651,6 +652,12 @@ struct NoteAdd: AsyncParsableCommand {
             guard found.count == 1 else {
                 throw IrisError("\(found.count) folders are named \(folder); give the id of one, from `iris notes folders`")
             }
+            // Another kind of account (IMAP) names its folders and notes otherwise, and a note made there could not be
+            // read back by its id.
+            guard isNoteFolderId(target.id) else {
+                throw IrisError("notes can be added only to iCloud or On My Mac folders, and \(target.name) is in "
+                    + "another kind of account; nothing was created")
+            }
             if target.topLevel && recentlyDeletedNames.contains(target.name) {
                 throw IrisError("\(target.name) is where Notes keeps deleted notes, and a note added there would be "
                     + "deleted; nothing was created")
@@ -667,21 +674,37 @@ struct NoteAdd: AsyncParsableCommand {
             }
             // From here on the note may exist: no error may invite creating it again.
             let id = try createNote(script, in: target.id, html: noteHTML(title: title, body: body), folder: target.name)
-            let note: NoteDetail
-            do {
-                note = try readNote(id, html: false, allowed: allowed)
-            } catch {
-                throw IrisError("the note \(id) was created in \(target.name) but could not be read back: \(error); "
-                    + "do not create it again")
-            }
-            // The id of a note kept outside the folder asked for may be outside the scope: it is not named.
-            guard note.folderId == target.id else {
-                throw IrisError("a note was created, but Notes keeps it outside \(target.name); do not create it again")
-            }
-            return note
+            return try readBack(id, in: target, scoped: allowed != nil) { try readNote($0, html: false, allowed: allowed) }
         }
         try emit(note)
     }
+}
+
+/// The note just created, read back with `read`; every error says it was created and not to create it again, and
+/// none passes on the read's own words, which can ask for a run again. Under a scope a note kept outside the folder
+/// asked for is not named: its id and folder may be outside the scope.
+func readBack(_ id: String, in folder: AddFolder, scoped: Bool, read: (String) throws -> NoteDetail) throws -> NoteDetail {
+    let note: NoteDetail
+    do {
+        note = try read(id)
+    } catch {
+        throw IrisError("the note \(id) was created in \(folder.name), but Notes did not hand it back when Iris read it; "
+            + "do not create it again: it is there, and \(scoped ? "show_note" : "iris notes show") shows it")
+    }
+    guard note.folderId == folder.id else {
+        if scoped {
+            throw IrisError("a note was created, but Notes keeps it outside \(folder.name); do not create it again, "
+                + "and check it on the Mac")
+        }
+        throw IrisError("the note \(id) was created, but Notes keeps it in \(note.folder ?? "no listed folder") "
+            + "(\(note.folderId ?? "no id")), not in \(folder.name); do not create it again")
+    }
+    return note
+}
+
+/// A folder of an iCloud or On My Mac account, in the form Notes prints; another kind of account (IMAP) has others.
+private func isNoteFolderId(_ id: String) -> Bool {
+    id.wholeMatch(of: #/x-coredata://[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/ICFolder/p[0-9]+/#) != nil
 }
 
 private func noSuchFolder(_ token: String) -> IrisError {
@@ -755,16 +778,18 @@ private func addFolders(allowed: Set<String>?) throws -> [AddFolder] {
         .map { AddFolder(id: ids[$0], name: names[$0], topLevel: accounts.contains(containers[$0])) }
 }
 
-/// What Notes names its Recently Deleted folder, in every language it has, from Notes' own table: Notes' scripting
-/// tells it from other folders by nothing else. English is kept when the table cannot be read.
+/// What Notes names its Recently Deleted folder in English and in this Mac's preferred languages, from Notes' own
+/// table: Notes' scripting tells it from other folders by nothing else.
 let recentlyDeletedNames: Set<String> = {
     var names: Set<String> = ["Recently Deleted"]
     let path = "/System/Library/PrivateFrameworks/NotesShared.framework/Versions/A/Resources/Localizable.loctable"
-    if let data = FileManager.default.contents(atPath: path),
-       let table = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-        for case let strings as [String: Any] in table.values {
-            if let name = strings["Recently Deleted"] as? String { names.insert(name) }
-        }
+    guard let data = FileManager.default.contents(atPath: path),
+          let table = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+        return names
+    }
+    // The table's languages as this Mac prefers them; Notes takes the first it has, so each preferred one counts.
+    for language in Bundle.preferredLocalizations(from: Array(table.keys), forPreferences: Locale.preferredLanguages) {
+        if let name = (table[language] as? [String: Any])?["Recently Deleted"] as? String { names.insert(name) }
     }
     return names
 }()

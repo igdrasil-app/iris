@@ -244,7 +244,7 @@ let tools: [Tool] = [
     ]),
 
     Tool(name: "add_note",
-         description: "Create a new Apple Note from plain text. Returns it as show_note shows it. title is its first line, which Notes takes as its name; body follows, one line of the note per line of the text. The text is stored as written: HTML or markup in it shows as typed, never as formatting; a tab becomes four spaces. Recently Deleted and smart folders are refused, with nothing created, and so can a folder shared with other people. An error that says the note may have been created means: check the folder's notes before adding it again. Iris cannot change, add to or delete an existing note.",
+         description: "Create a new Apple Note from plain text. Returns it as show_note shows it. title is its first line, which Notes takes as its name; body follows, one line of the note per line of the text. The text is stored as written: HTML or markup in it shows as typed, never as formatting; a tab becomes four spaces. Recently Deleted, smart folders and folders of accounts other than iCloud or On My Mac are refused, with nothing created, and so can a folder shared with other people. An error that says the note may have been created means: check the folder's notes before adding it again. Iris cannot change, add to or delete an existing note.",
          command: ["notes", "add"], scope: .folders, parameters: [
         Parameter(name: "folder", kind: .string, description: "Folder id or name, from note_folders. Must name one folder.", required: true),
         Parameter(name: "title", kind: .string, description: "Title: one line, not empty.", required: true),

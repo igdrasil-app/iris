@@ -100,7 +100,7 @@ struct MCP: ParsableCommand {
                 "folders": ["Inbox"], "noteWrites": true}' \\
                 > ~/Library/Application\\ Support/Iris/http-scope)
 
-            Then add_note is offered too, in the scope's folders only: a note is created in an allowed folder, and any other answers as one that does not exist, with nothing made. It refuses, with nothing created, Recently Deleted, a smart folder, and a folder shared with other people: each call carries --not-shared, and the tool does not offer notShared. It creates a new note from plain text; nothing changes, adds to or deletes an existing note, over HTTP or anywhere, since Notes' scripting rewrites a note's whole body on any change, which drops its images and turns its checklists into plain bullets.
+            Then add_note is offered too, in the scope's folders only: a note is created in an allowed folder, and any other answers as one that does not exist, with nothing made. It refuses, with nothing created, Recently Deleted, a smart folder, a folder of an account other than iCloud or On My Mac, and a folder shared with other people: each call carries --not-shared, and the tool does not offer notShared. It creates a new note from plain text; nothing changes, adds to or deletes an existing note, over HTTP or anywhere, since Notes' scripting rewrites a note's whole body on any change, which drops its images and turns its checklists into plain bullets.
 
             One write at a time, calendar, reminder and note writes alike; reads go on meanwhile. At most 20 write calls, every kind counted together, reach their command in any rolling hour, one the command refuses included; past that a call is refused and says in how many minutes, and at what time (ISO 8601), the next is possible. The budget, {"writesLeft", "writesPerHour", "writesResetAt"}, the write calls allowed now and when all are free again (null when none is counted, never early), comes with every response to a write tool call once the server has started: as a text part after a tool result, refused or not, or as the error's data. The tool write_budget, offered with any write tool, gives the same without being counted, and an error while the server is starting; it is answered by the server, not a command, and not offered over stdio. delete_event with span future is refused: a whole series is deleted on the Mac. add_event with repeat still creates a whole series in one call; changing a whole series with update_event and span future needs "sharedEvents": true.
 
@@ -394,9 +394,9 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
     guard let finished = collect(process, identity, output, errors, exited: exited, within: toolDeadline) else {
         // No "try again": a write may have been saved before the child was stopped, and repeating it would double it.
         return ToolCall(result: toolResult("\(name) did not finish within \(toolDeadline) seconds and was stopped; "
-            + "whether it took effect is not known. Before repeating a change, check that it was not made: with events "
-            + "for a calendar change, with reminders for a reminder. If a permission dialog is open on this Mac, answer "
-            + "it; if Calendar, Notes or Reminders is not responding, open it.",
+            + "whether it took effect is not known." + (isHTTPWrite(name) ? " " + checkBeforeRepeating(tool) : "")
+            + " If a permission dialog is open on this Mac, answer it; if Calendar, Notes or Reminders is not "
+            + "responding, open it.",
             isError: true), started: true)
     }
     let out = String(decoding: finished.output, as: UTF8.self)
@@ -405,10 +405,26 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
     if process.terminationStatus == 0 {
         return ToolCall(result: toolResult(out.trimmingCharacters(in: .whitespacesAndNewlines)), started: true)
     }
+    let signalled = process.terminationReason == .uncaughtSignal
+    // Over stdio and HTTP alike: a write ended by a signal (the server stopping it, or a crash) may have taken effect.
+    if signalled && isHTTPWrite(name) {
+        return ToolCall(result: toolResult("\(name) was stopped before it finished; whether it took effect is not known. "
+            + checkBeforeRepeating(tool), isError: true), started: true, signalled: true)
+    }
     // ArgumentParser follows a validation message with usage lines; those describe flags, not tool parameters.
     let message = err.split(separator: "\n").prefix { !$0.hasPrefix("Usage:") }.joined(separator: "\n")
     return ToolCall(result: toolResult(message.trimmingCharacters(in: .whitespacesAndNewlines), isError: true),
-                    started: true, signalled: process.terminationReason == .uncaughtSignal)
+                    started: true, signalled: signalled)
+}
+
+/// What to do before repeating a write whose outcome is not known, with the read tool for what it changes.
+func checkBeforeRepeating(_ tool: Tool) -> String {
+    let check = switch tool.scope {
+    case .lists: "reminders for a reminder"
+    case .folders: "notes for a note"
+    default: "events for an event"
+    }
+    return "Before repeating it, check with \(check) that it was not made."
 }
 
 /// What a started child of this binary wrote, once it exits; `exited` is signalled by its termination handler.

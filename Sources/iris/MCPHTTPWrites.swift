@@ -273,17 +273,9 @@ final class WriteGuard {
                 + "Reads still work.", isError: true)
         }
 
-        var call = try run()
+        // A write stopped before it finished already says so (`runTool`), and is recorded as it says.
+        let call = try run()
         guard call.started else { return call.result }
-        if call.signalled {
-            let check = switch tool.scope {
-            case .lists: "reminders"
-            case .folders: "notes"
-            default: "events"
-            }
-            call.result = toolResult("\(tool.name) was stopped before it finished; whether it took effect is not "
-                + "known. Before repeating a change, check with \(check) that it was not made.", isError: true)
-        }
         do {
             try record(tool.name, call.result)
         } catch {

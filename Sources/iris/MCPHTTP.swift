@@ -64,7 +64,8 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
         note += " New notes can be created from plain text (add_note) only in the note folders its owner chose, "
             + (scope.writes || scope.reminderWrites ? "within the same limit, every write counted together"
                 : "at most \(writesPerHour) write calls an hour")
-            + "; Recently Deleted, smart folders and folders shared with other people are refused, and an existing "
+            + "; Recently Deleted, smart folders, folders of accounts other than iCloud or On My Mac and folders shared "
+            + "with other people are refused, and an existing "
             + "note cannot be changed, added to or deleted here."
     }
     note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
