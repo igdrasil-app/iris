@@ -1,9 +1,9 @@
 import Foundation
 import Network
 
-/// The tools offered over HTTP: the read tools, by name, and the calendar writes (`httpWriteToolNames`) and
-/// reminder writes (`httpReminderWriteToolNames`) when the scope file turns them on. Allowlists, so a tool
-/// added to iris later stays off HTTP until it is named in one.
+/// The tools offered over HTTP: the read tools, by name, and the calendar writes (`httpWriteToolNames`), reminder
+/// writes (`httpReminderWriteToolNames`) and note write (`httpNoteWriteToolNames`) when the scope file turns them on.
+/// Allowlists, so a tool added to iris later stays off HTTP until it is named in one.
 let httpToolNames = ["calendars", "events", "note_folders", "notes", "search_notes", "show_note",
                      "reminder_lists", "reminders", "contacts", "show_contact"]
 
@@ -13,10 +13,12 @@ let defaultTokenFile = "~/Library/Application Support/Iris/http-token"
 /// The tools a server with this scope offers, each limited to it. The reminder tools, reads and writes, only
 /// when the scope names lists or says "all": a calendar or folder tool stays with none allowed and answers
 /// empty, but a scope file written before reminders came to HTTP has no lists, and offers what it did then.
-/// The contacts tools, reads, only when the scope shares contacts. write_budget with any write tool.
+/// The contacts tools, reads, only when the scope shares contacts. add_note only when the scope names folders or
+/// says "all". write_budget with any write tool.
 func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
     let names = httpToolNames + (scope.writes ? httpWriteToolNames : [])
         + (scope.reminderWrites ? httpReminderWriteToolNames : [])
+        + (scope.noteWrites && scope.folders?.isEmpty != true ? httpNoteWriteToolNames : [])
     let offering = try tools
         .filter { names.contains($0.name) && !($0.scope == .lists && scope.lists?.isEmpty == true)
             && !($0.scope == .contacts && !scope.contacts) }
@@ -37,8 +39,9 @@ private func readOnlyNote(_ offering: [Tool]) -> String {
         + "and cannot create, change or delete anything." + scopeNote(offering)
 }
 
-/// For a server with calendar writes, reminder writes or both on.
+/// For a server with calendar, reminder or note writes on, or several.
 private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
+    let notesWritable = offering.contains { httpNoteWriteToolNames.contains($0.name) }
     var note = " This endpoint offers \(offering.map(\.name).joined(separator: ", "))."
     if scope.writes {
         note += " Calendar events can be created, "
@@ -51,24 +54,42 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     }
     if scope.reminderWrites {
         note += " Reminders can be added, changed, completed and deleted only in the reminder lists its owner chose, "
-            + (scope.writes ? "within the same limit, calendar and reminder writes counted together"
+            + (scope.writes ? "within the same limit, every write counted together"
                 : "at most \(writesPerHour) write calls an hour")
             + "; deleting a repeating reminder, which would delete every occurrence, is not available here: delete it "
             + "on the Mac, or complete its occurrences one at a time. A series that has ended, its last occurrence "
             + "completed, has nothing left to lose and can be deleted."
     }
+    if notesWritable {
+        note += " New notes can be created from plain text (add_note) only in the note folders its owner chose, "
+            + (scope.writes || scope.reminderWrites ? "within the same limit, every write counted together"
+                : "at most \(writesPerHour) write calls an hour")
+            + "; Recently Deleted, smart folders, folders of accounts other than iCloud or On My Mac and folders shared "
+            + "with other people are refused, and an existing "
+            + "note cannot be changed, added to or deleted here."
+    }
     note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
         + "after a tool result or as the error's data: JSON with writesLeft (the write calls this endpoint allows "
         + "now), writesPerHour and writesResetAt (when all are free again, null when none is used). write_budget "
         + "gives the same without using one. Check it before a bulk change, and leave room to undo it."
-    let readOnly = if !scope.writes {
-        "Calendar events and notes are"
-    } else if !scope.reminderWrites && offering.contains(where: { $0.scope == .lists }) {
-        "Notes and reminders are"
-    } else {
-        "Notes are"
-    }
-    return note + " \(readOnly) read only." + scopeNote(offering)
+    // What cannot be changed here at all.
+    var readOnly: [String] = []
+    if !scope.writes { readOnly.append("calendar events") }
+    if !notesWritable { readOnly.append("notes") }
+    if !scope.reminderWrites && offering.contains(where: { $0.scope == .lists }) { readOnly.append("reminders") }
+    guard let last = readOnly.popLast() else { return note + scopeNote(offering) }
+    let things = readOnly.isEmpty ? last : readOnly.joined(separator: ", ") + " and " + last
+    return note + " " + things.prefix(1).uppercased() + things.dropFirst() + " are read only." + scopeNote(offering)
+}
+
+/// What the write guards' refusals say the writes change: "calendar", "reminder or note", "calendar, reminder or note".
+func writeNoun(_ scope: HTTPScope) -> String {
+    var kinds: [String] = []
+    if scope.writes { kinds.append("calendar") }
+    if scope.reminderWrites { kinds.append("reminder") }
+    if scope.noteWrites { kinds.append("note") }
+    guard let last = kinds.popLast() else { return "calendar" }
+    return kinds.isEmpty ? last : kinds.joined(separator: ", ") + " or " + last
 }
 
 private let maxConnections = 16      // one more is closed as soon as it arrives
@@ -82,20 +103,17 @@ private let maxHead = (maxHeaders + 1) * (maxHeadLine + 2)
 // Under 2026-07-28 these JSON-RPC errors also carry an HTTP status (Streamable HTTP, Request Metadata).
 private let modernErrorStatus = [-32022: 400, -32020: 400, -32601: 404]
 
-/// Serves the read tools, and the calendar and reminder writes when the scope file says so, on 127.0.0.1 until
-/// SIGTERM or SIGINT, then stops any tool call still running. Every tool call is limited to the scope pinned
-/// here, at start. `stateDir` holds the write record and the count of recent writes, one for both kinds of
-/// write; with both off it is not touched.
+/// Serves the read tools, and the calendar, reminder and note writes when the scope file says so, on 127.0.0.1
+/// until SIGTERM or SIGINT, then stops any tool call still running. Every tool call is limited to the scope pinned
+/// here, at start. `stateDir` holds the write record and the count of recent writes, one for every kind of
+/// write; with all off it is not touched.
 func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String) throws {
     let token = try readToken((tokenFile as NSString).expandingTildeInPath)
     let scope = try readScope((scopeFile as NSString).expandingTildeInPath)
     let offering = try httpOffering(scope)
-    let noun = switch (scope.writes, scope.reminderWrites) {
-    case (true, true): "calendar or reminder"
-    case (false, true): "reminder"
-    default: "calendar"
-    }
-    let writes = scope.writes || scope.reminderWrites ? try WriteGuard(stateDir: stateDir, noun: noun) : nil
+    // Any write offered is guarded, whichever kind.
+    let writes = offering.contains(where: { isHTTPWrite($0.name) })
+        ? try WriteGuard(stateDir: stateDir, noun: writeNoun(scope)) : nil
     // A client gone mid-reply is an error on that one write, not the end of the server.
     signal(SIGPIPE, SIG_IGN)
     let stop = DispatchSemaphore(value: 0)
@@ -152,7 +170,8 @@ func readyLine(port: Int, offering: [Tool], _ scope: HTTPScope) -> [String: Any]
      "folders": scope.folders.map { $0.count as Any } ?? "all",
      "lists": scope.lists.map { $0.count as Any } ?? "all",
      "contacts": scope.contacts ? "all" as Any : [String](),
-     "writes": scope.writes, "sharedEvents": scope.sharedEvents, "reminderWrites": scope.reminderWrites]
+     "writes": scope.writes, "sharedEvents": scope.sharedEvents, "reminderWrites": scope.reminderWrites,
+     "noteWrites": scope.noteWrites]
 }
 
 /// The token, read once.

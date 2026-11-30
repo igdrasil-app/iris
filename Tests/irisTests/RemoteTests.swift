@@ -18,6 +18,13 @@ final class RemoteTests: XCTestCase {
             let file = ScopeFile(calendars: [], folders: folders, writes: true)
             XCTAssertEqual(accessWord(.folders, file), folders == [] ? "none" : "read")
         }
+        // Note writes reach only Notes, and calendar or reminder writes never reach Notes.
+        for folders in [nil, named] as [[String]?] {
+            let file = ScopeFile(calendars: named, folders: folders, lists: named, noteWrites: true)
+            XCTAssertEqual(accessWord(.folders, file), "read and write")
+            XCTAssertEqual(accessWord(.calendars, file), "read")
+            XCTAssertEqual(accessWord(.lists, file), "read")
+        }
         // A file without lists has the default, [].
         XCTAssertEqual(accessWord(.lists, ScopeFile(calendars: nil, folders: nil)), "none")
         for lists in [nil, named] as [[String]?] {
@@ -104,10 +111,27 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    // Note writes in the status: folders "all" and no lists, so nothing is looked up.
+    func testNoteWritesStatus() throws {
+        let folder = NSTemporaryDirectory() + "iris-status-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let path = folder + "/http-scope"
+        for (writes, counted) in [(false, "note writes"), (true, "calendar and note writes together")] {
+            try writeScopeFile(ScopeFile(calendars: [], folders: nil, writes: writes, noteWrites: true), to: path)
+            let state = try remoteState(scopePath: path, tokenPath: folder + "/no-token")
+            XCTAssertEqual(state.usable, true)
+            XCTAssertEqual(state.notes, AppAccess(access: "read and write", items: .all))
+            XCTAssertEqual(state.writesCounted, counted)
+            XCTAssertEqual(state.tools?.contains("add_note"), true)
+            XCTAssertEqual(state.tools?.contains("write_budget"), true)
+        }
+    }
+
     // The status names what is in scope: no assistant may reach it, over stdio or HTTP.
     func testRemoteIsNoTool() throws {
         XCTAssertFalse(tools.contains { $0.command.first == "remote" })
-        let everything = HTTPScope(calendars: nil, folders: nil, lists: nil, writes: true, sharedEvents: true, reminderWrites: true)
+        let everything = HTTPScope(calendars: nil, folders: nil, lists: nil, writes: true, sharedEvents: true, reminderWrites: true,
+                                   noteWrites: true)
         XCTAssertFalse(try httpOffering(everything).contains { $0.command.first == "remote" })
     }
 }

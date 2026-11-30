@@ -173,7 +173,7 @@ private func statusJSON(_ state: RemoteState) -> [String: Any] {
 func accessWord(_ kind: ScopeKind, _ file: ScopeFile) -> String {
     switch kind {
     case .calendars: file.calendars?.isEmpty == true ? "none" : file.writes ? "read and write" : "read"
-    case .folders: file.folders?.isEmpty == true ? "none" : "read"
+    case .folders: file.folders?.isEmpty == true ? "none" : file.noteWrites ? "read and write" : "read"
     case .lists: file.lists?.isEmpty == true ? "none" : file.reminderWrites ? "read and write" : "read"
     case .contacts: file.contacts ? "read" : "none"
     }
@@ -208,12 +208,12 @@ private func orNull(_ value: Any?) -> Any {
 
 /// Which writes share the hourly limit; nil when no write is on.
 private func writesCounted(_ file: ScopeFile) -> String? {
-    switch (file.writes, file.reminderWrites) {
-    case (true, true): "calendar and reminder writes together"
-    case (true, false): "calendar writes"
-    case (false, true): "reminder writes"
-    case (false, false): nil
-    }
+    var kinds: [String] = []
+    if file.writes { kinds.append("calendar") }
+    if file.reminderWrites { kinds.append("reminder") }
+    if file.noteWrites { kinds.append("note") }
+    guard let last = kinds.popLast() else { return nil }
+    return kinds.isEmpty ? "\(last) writes" : kinds.joined(separator: ", ") + " and \(last) writes together"
 }
 
 private func modificationDate(_ path: String) -> Date? {

@@ -154,6 +154,12 @@ let notRepeatingParameter = Parameter(
     description: "Refuse, with nothing deleted, a reminder that repeats, since deleting it deletes every occurrence; a series that has ended, its last occurrence completed, is deleted. Default: off.",
     flag: "not-repeating")
 
+/// Over HTTP this parameter is dropped and --not-shared always pinned in its place (`Tool.limited(to:)`).
+let notSharedParameter = Parameter(
+    name: "notShared", kind: .flag,
+    description: "Refuse, with nothing created, a folder shared with other people. Default: off.",
+    flag: "not-shared")
+
 private let sharedNote = " An event with other people on it can be refused, with nothing changed, where changing such events is not allowed."
 
 let tools: [Tool] = [
@@ -235,6 +241,15 @@ let tools: [Tool] = [
          command: ["notes", "show"], scope: .folders, parameters: [
         // --html stays CLI-only: HTML bodies embed images as data URIs and run to tens of megabytes.
         Parameter(name: "id", kind: .positional, description: "Note id, from notes.", required: true),
+    ]),
+
+    Tool(name: "add_note",
+         description: "Create a new Apple Note from plain text. Returns it as show_note shows it. title is its first line, which Notes takes as its name; body follows, one line of the note per line of the text. The text is stored as written: HTML or markup in it shows as typed, never as formatting; a tab becomes four spaces. Recently Deleted, smart folders and folders of accounts other than iCloud or On My Mac are refused, with nothing created, and so can a folder shared with other people. An error that says the note may have been created means: check the folder's notes before adding it again. Iris cannot change, add to or delete an existing note.",
+         command: ["notes", "add"], scope: .folders, parameters: [
+        Parameter(name: "folder", kind: .string, description: "Folder id or name, from note_folders. Must name one folder.", required: true),
+        Parameter(name: "title", kind: .string, description: "Title: one line, not empty.", required: true),
+        Parameter(name: "body", kind: .string, description: "The text after the title. Default: none."),
+        notSharedParameter,
     ]),
 
     Tool(name: "reminder_lists",

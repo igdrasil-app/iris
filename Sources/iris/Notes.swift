@@ -4,8 +4,12 @@ import Foundation
 struct NotesCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "notes",
-        abstract: "Read Apple Notes.",
-        subcommands: [NoteFolders.self, NoteList.self, NoteSearch.self, NoteShow.self]
+        abstract: "Read Apple Notes, and create new ones.",
+        discussion: """
+            Existing notes are never changed, added to or deleted: Notes' scripting rewrites a note's whole body \
+            on any change, and drops its images and turns its checklists into plain bullets.
+            """,
+        subcommands: [NoteFolders.self, NoteList.self, NoteSearch.self, NoteShow.self, NoteAdd.self]
     )
 }
 
@@ -585,6 +589,7 @@ private func readNote(_ id: String, html: Bool, allowed: Set<String>?) throws ->
 
 /// NSAppleScript must run on the main thread: off it the reply never arrives and the call hangs with no timeout.
 /// The source is a fixed string; the only caller text ever put in is a note id that passed `isNoteId`.
+/// `notes add` passes its text as Apple Event parameters instead (`createNote`).
 @MainActor
 func runNotesScript(_ source: String) throws -> NSAppleEventDescriptor {
     guard let script = NSAppleScript(source: source) else { throw IrisError("the Notes script does not compile") }
@@ -592,6 +597,379 @@ func runNotesScript(_ source: String) throws -> NSAppleEventDescriptor {
     let result = script.executeAndReturnError(&error)
     if let error { throw notesError(error) }
     return result
+}
+
+struct NoteAdd: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "add",
+        abstract: "Create a note from plain text. Prints it as `iris notes show` does.",
+        discussion: """
+            --title is the note's first line, which Notes takes as its name; --body follows it, one line of the \
+            note per line of the text, an empty line kept, one line break at its end dropped. The text is stored \
+            as written: Iris escapes it, so HTML or markup in it is shown as typed, never as formatting; a tab \
+            becomes four spaces, as Notes keeps no tabs. --folder must name one folder: a name several folders \
+            share is refused, so give the id from `iris notes folders`. Refused, with nothing created: Recently \
+            Deleted, known by its name in any language Notes has at the top of an account, so a folder of yours \
+            there with such a name is refused too, and every folder at the top of an account when Notes' names \
+            for it cannot be read on this macOS (then choose a folder inside one); a smart folder (one that shows notes by Iris, an empty one by \
+            Notes itself, whose error then reads as an unconfirmed note); a folder of an account other than \
+            iCloud or On My Mac; and with --not-shared, a folder shared with other people, itself or through a \
+            folder it is in. Existing notes are never changed, added to or deleted.
+
+            Once the note is sent to Notes, an error says whether it may have been created: then check the \
+            notes in that folder (`iris notes list --folder`) before adding it again, never add it again blindly.
+
+            The first run asks to let Iris control Notes; a denial is changed under System Settings › Privacy & \
+            Security › Automation. Each request to Notes has its own limit: 10 seconds for the folder list and 30 \
+            for the folder check, both before anything is made, so a slow Notes fails with nothing made; 30 for \
+            the make; and 30 for each request that reads the note back.
+            """
+    )
+
+    @Option(help: "Folder id or name, from `iris notes folders`. Required. Must name one folder.")
+    var folder: String
+
+    @Option(help: "Title: the note's first line. Required; not empty or only whitespace, and one line.")
+    var title: String
+
+    @Option(help: "The text after the title, plain text; line breaks start new lines. An empty string means none. Default: none.")
+    var body: String?
+
+    @Flag(name: .customLong("not-shared"), help: "Refuse, with nothing created, a folder shared with other people. Default: off.")
+    var notShared = false
+
+    @Option(help: allowedHelp(.folders))
+    var allowedFolders: String?
+
+    func validate() throws {
+        if title.allSatisfy(\.isWhitespace) { throw ValidationError("--title must not be empty or only whitespace") }
+        if title.contains(where: \.isNewline) { throw ValidationError("--title must be one line; put the rest in --body") }
+        _ = try allowedIds(allowedFolders, "--allowed-folders")
+    }
+
+    func run() async throws {
+        let allowed = try allowedIds(allowedFolders, "--allowed-folders")
+        let note = try await MainActor.run { () throws -> NoteDetail in
+            let script = try addNoteScript()
+            let folders = try addFolders(allowed: allowed)
+            let (found, missing) = pick([folder], from: folders, allowed: allowed, id: \.id, name: \.name)
+            guard missing.isEmpty, let found, let target = found.first else { throw noSuchFolder(folder) }
+            guard found.count == 1 else {
+                throw IrisError("\(found.count) folders are named \(folder); give the id of one, from `iris notes folders`")
+            }
+            // Another kind of account (IMAP) names its folders and notes otherwise, and a note made there could not be
+            // read back by its id.
+            guard isNoteFolderId(target.id) else {
+                throw IrisError("notes can be added only to iCloud or On My Mac folders, and \(target.name) is in "
+                    + "another kind of account; nothing was created")
+            }
+            // A folder deleted since it was listed answers as one that never was.
+            guard let facts = try folderFacts(script, target.id) else { throw noSuchFolder(folder) }
+            if let refusal = addRefusal(target, facts, notShared: notShared) { throw IrisError(refusal) }
+            // From here on the note may exist: no error may invite creating it again.
+            let id = try createNote(script, in: target.id, html: noteHTML(title: title, body: body), folder: target.name)
+            return try readBack(id, in: target, scoped: allowed != nil) { try readNote($0, html: false, allowed: allowed) }
+        }
+        try emit(note)
+    }
+}
+
+/// What a folder is, as `addRefusal` needs it: whether it or a folder it sits in is shared, and the folder each note
+/// it shows is kept in, nil where Notes gave no key.
+struct FolderFacts {
+    let shared: Bool
+    let homes: [String?]
+}
+
+/// Why a note may not be added to this folder, or nil: Recently Deleted, at the top of its account (`DeletedFolderNames`),
+/// and every folder there when its names cannot be read; a smart folder, which shows notes kept elsewhere; one whose
+/// notes cannot all be placed; and with `notShared`, one shared with other people, itself or through a folder it sits in.
+func addRefusal(_ folder: AddFolder, _ facts: FolderFacts, notShared: Bool,
+                deletedNames: DeletedFolderNames = recentlyDeletedNames) -> String? {
+    if folder.topLevel && deletedNames == .unknown {
+        return "Iris cannot tell Recently Deleted from other folders on this macOS, so adding to a folder at the top of "
+            + "an account is refused; choose a folder inside one. Nothing was created."
+    }
+    if folder.topLevel && deletedNames.mayBe(folder.name) {
+        return "\(folder.name) is where Notes keeps deleted notes, and a note added there would be deleted; nothing was created"
+    }
+    if facts.homes.contains(where: { $0 == nil }) {
+        return "could not tell whether \(folder.name) is a smart folder; nothing was created"
+    }
+    if facts.homes.contains(where: { $0 != folder.id }) {
+        return "\(folder.name) is a smart folder: it shows notes kept in other folders and cannot hold one of its own; "
+            + "nothing was created"
+    }
+    if notShared && facts.shared {
+        return "this folder is shared with other people; adding notes to a shared folder is not available here — "
+            + "add it on the Mac. Nothing was created."
+    }
+    return nil
+}
+
+/// The note just created, read back with `read`; every error says it was created and not to create it again, and
+/// none passes on the read's own words, which can ask for a run again. Under a scope a note kept outside the folder
+/// asked for is not named: its id and folder may be outside the scope.
+func readBack(_ id: String, in folder: AddFolder, scoped: Bool, read: (String) throws -> NoteDetail) throws -> NoteDetail {
+    let note: NoteDetail
+    do {
+        note = try read(id)
+    } catch {
+        throw IrisError("the note \(id) was created but could not be read back; do not create it again: check the "
+            + "notes before adding anything again")
+    }
+    guard note.folderId == folder.id else {
+        if scoped {
+            throw IrisError("a note was created, but Notes keeps it outside \(folder.name); do not create it again, "
+                + "and check it on the Mac")
+        }
+        throw IrisError("the note \(id) was created, but Notes keeps it in \(note.folder ?? "no listed folder") "
+            + "(\(note.folderId ?? "no id")), not in \(folder.name); do not create it again")
+    }
+    return note
+}
+
+/// A folder of an iCloud or On My Mac account, in the form Notes prints; another kind of account (IMAP) has others.
+private func isNoteFolderId(_ id: String) -> Bool {
+    id.wholeMatch(of: #/x-coredata://[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/ICFolder/p[0-9]+/#) != nil
+}
+
+private func noSuchFolder(_ token: String) -> IrisError {
+    IrisError("no folder named \(token); see `iris notes folders`")
+}
+
+/// The note's HTML as Notes writes it: one div per line, the title first; an empty line a div with a line break.
+func noteHTML(title: String, body: String?) -> String {
+    // A line ends at a Character that is a line break: "\r\n" is one, and no other scalar joins one.
+    // An empty body is none, not an empty line; a body that ends with a line break ends there, with no empty line after.
+    var text = body ?? ""
+    if text.last?.isNewline == true { text.removeLast() }
+    let bodyLines = text.isEmpty ? [] : text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    return ([title] + bodyLines).map { line in
+        line.isEmpty ? "<div><br></div>" : "<div>" + escapedLine(line) + "</div>"
+    }.joined()
+}
+
+/// Every scalar HTML reads as markup escaped, one by one: a grapheme cluster can hold a "<" with a mark on it,
+/// which a Character comparison would miss. A space HTML would collapse, at either end of the line or after a space or
+/// tab, is a no-break space; a tab, which Notes turns into one space, is four.
+private func escapedLine(_ line: String) -> String {
+    let scalars = Array(line.unicodeScalars)
+    var escaped = ""
+    for (index, scalar) in scalars.enumerated() {
+        switch scalar {
+        case "&": escaped += "&amp;"
+        case "<": escaped += "&lt;"
+        case ">": escaped += "&gt;"
+        case "\"": escaped += "&quot;"
+        case "'": escaped += "&#39;"
+        case "\t": escaped += "&nbsp;&nbsp;&nbsp;&nbsp;"
+        case " " where index == 0 || index == scalars.count - 1 || scalars[index - 1] == " " || scalars[index - 1] == "\t":
+            escaped += "&nbsp;"
+        default: escaped.unicodeScalars.append(scalar)
+        }
+    }
+    return escaped
+}
+
+/// A folder as `notes add` resolves it: whether it sits at the top of its account, where Recently Deleted is.
+struct AddFolder {
+    let id: String
+    let name: String
+    let topLevel: Bool
+}
+
+// What `notes add` needs to find the folder, without the notes of every folder that `notes folders` counts.
+// A fixed script: no caller text goes in. The folder ids are asked for again last (see `unshifted`).
+// 10 seconds: a slow Notes fails here, before anything is made, well inside a tool's 60.
+private let addFoldersScript = """
+    tell application "Notes"
+        with timeout of 10 seconds
+            {id of every folder, name of every folder, id of container of every folder, id of every account, ¬
+                id of every folder}
+        end timeout
+    end tell
+    """
+
+@MainActor
+private func addFolders(allowed: Set<String>?) throws -> [AddFolder] {
+    if allowed?.isEmpty == true { return [] }
+    let parts = items(try runNotesScript(addFoldersScript))
+    guard parts.count == 5 else { throw IrisError("Notes returned \(parts.count) lists for folders, expected 5") }
+    let ids = strings(parts[0])
+    let names = strings(parts[1])
+    let containers = strings(parts[2])
+    let accounts = Set(strings(parts[3]))
+    guard unshifted(ids, strings(parts[4])), names.count == ids.count, containers.count == ids.count else {
+        throw IrisError("Notes changed while folders were read; run again")
+    }
+    return ids.indices.filter { allowed?.contains(ids[$0]) ?? true }
+        .map { AddFolder(id: ids[$0], name: names[$0], topLevel: accounts.contains(containers[$0])) }
+}
+
+/// How Notes names its Recently Deleted folder, which its scripting tells from other folders by nothing else, in every
+/// language, as Notes can run in one of its own. Unknown when either of Notes' tables cannot be read or names it
+/// nowhere: then no folder at the top of an account can be told from it.
+enum DeletedFolderNames: Equatable {
+    case known(Set<String>)
+    case unknown
+
+    /// Whether a folder at the top of its account with this name may be Recently Deleted. A folder of yours with such
+    /// a name is refused too, which is safe.
+    func mayBe(_ name: String) -> Bool {
+        guard case .known(let names) = self else { return true }
+        return names.contains(name)
+    }
+}
+
+/// The names from both of Notes' tables, each language to key to text. NotesShared's has the folder's name under the
+/// key "Recently Deleted". Notes.app's has no such key, and words it otherwise in some languages ("Suppressions
+/// récentes" beside "Suppr. récentes"): its names are taken from the sentences whose English names Recently Deleted
+/// and that quote one thing only, the folder (a sentence that quotes two also quotes the Notes folder).
+func deletedFolderNames(shared: [String: Any]?, app: [String: Any]?) -> DeletedFolderNames {
+    guard let shared, let app, let english = app["en"] as? [String: Any] else { return .unknown }
+    var fromShared: Set<String> = []
+    for case let strings as [String: Any] in shared.values {
+        if let name = strings["Recently Deleted"] as? String { fromShared.insert(name) }
+    }
+    let keys = english.filter { ($0.value as? String)?.contains("Recently Deleted") == true }.map(\.key)
+    var fromApp: Set<String> = []
+    for case let strings as [String: Any] in app.values {
+        for case let sentence as String in keys.compactMap({ strings[$0] }) {
+            let quoted = sentence.matches(of: #/[«„“"「『‘‚‹]([^«»„“”"「」『』‘’‚‹›]+)[»“”"」』’‘›]/#)
+            if quoted.count == 1 { fromApp.insert(quoted[0].1.trimmingCharacters(in: .whitespaces)) }
+        }
+    }
+    guard fromShared.contains("Recently Deleted"), !fromApp.isEmpty else { return .unknown }
+    return .known(fromShared.union(fromApp))
+}
+
+let recentlyDeletedNames: DeletedFolderNames = {
+    func table(_ path: String) -> [String: Any]? {
+        FileManager.default.contents(atPath: path)
+            .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+    }
+    return deletedFolderNames(
+        shared: table("/System/Library/PrivateFrameworks/NotesShared.framework/Versions/A/Resources/Localizable.loctable"),
+        app: table("/System/Applications/Notes.app/Contents/Resources/Localizable.loctable"))
+}()
+
+// Compiled once per run; the folder id and the HTML arrive as Apple Event parameters of a handler, never as source.
+// Only a folder Notes cannot find answers missing value, and only before anything is made.
+private let addNoteSource = """
+    on folderFacts(folderId)
+        tell application "Notes"
+            with timeout of 30 seconds
+                try
+                    set theFolder to folder id folderId
+                    set isShared to shared of theFolder
+                on error number -1728
+                    return missing value
+                end try
+                -- A subfolder of a shared folder can say it is not shared itself: each folder up to the account counts.
+                set current to theFolder
+                repeat
+                    set holder to container of current
+                    if class of holder is not folder then exit repeat
+                    if shared of holder then set isShared to true
+                    set current to holder
+                end repeat
+                return {isShared, container of every note of theFolder}
+            end timeout
+        end tell
+    end folderFacts
+
+    on addNote(folderId, theHtml)
+        tell application "Notes"
+            with timeout of 30 seconds
+                return id of (make new note at folder id folderId with properties {body:theHtml})
+            end timeout
+        end tell
+    end addNote
+    """
+
+@MainActor
+private func addNoteScript() throws -> NSAppleScript {
+    var error: NSDictionary?
+    guard let script = NSAppleScript(source: addNoteSource), script.compileAndReturnError(&error) else {
+        throw error.map(notesError) ?? IrisError("the Notes script does not compile")
+    }
+    return script
+}
+
+/// A four-character code, as the Apple Event headers write them; the AppleScript ones are in Carbon, not imported.
+private func fourCharCode(_ code: String) -> FourCharCode {
+    code.utf8.reduce(0) { $0 << 8 | FourCharCode($1) }
+}
+
+private let appleScriptSuite = fourCharCode("ascr")      // kASAppleScriptSuite
+private let subroutineEvent = fourCharCode("psbr")       // kASSubroutineEvent
+private let subroutineName = fourCharCode("snam")        // keyASSubroutineName
+private let missingValue = fourCharCode("msng")          // cMissingValue
+
+/// Calls one handler of the compiled script, on the main thread as `runNotesScript` does and for the same reason:
+/// the subroutine event, the handler's name in lower case, its parameters a list. The result, or the error as
+/// Notes gave it.
+@MainActor
+private func callHandler(_ script: NSAppleScript, _ name: String, _ parameters: [String]) -> (NSAppleEventDescriptor, NSDictionary?) {
+    let event = NSAppleEventDescriptor(eventClass: appleScriptSuite, eventID: subroutineEvent,
+                                       targetDescriptor: .currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID),
+                                       transactionID: AETransactionID(kAnyTransactionID))
+    event.setDescriptor(NSAppleEventDescriptor(string: name.lowercased()), forKeyword: subroutineName)
+    let list = NSAppleEventDescriptor.list()
+    for (index, parameter) in parameters.enumerated() {
+        list.insert(NSAppleEventDescriptor(string: parameter), at: index + 1)
+    }
+    event.setParam(list, forKeyword: AEKeyword(keyDirectObject))
+    var error: NSDictionary?
+    return (script.executeAppleEvent(event, error: &error), error)
+}
+
+/// Whether the folder or one it sits in is shared, and the folders the notes it shows are kept in; nil when Notes
+/// finds no folder.
+@MainActor
+private func folderFacts(_ script: NSAppleScript, _ folderId: String) throws -> FolderFacts? {
+    let (result, error) = callHandler(script, "folderFacts", [folderId])
+    if let error {
+        if (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -1712 {
+            throw IrisError("Notes was slow to answer while Iris checked the folder, and nothing was made; try again "
+                + "once Notes responds")
+        }
+        throw notesError(error)
+    }
+    if result.descriptorType == typeType && result.typeCodeValue == missingValue { return nil }
+    let parts = items(result)
+    guard parts.count == 2 else { throw IrisError("Notes returned \(parts.count) items for a folder, expected 2") }
+    return FolderFacts(shared: parts[0].booleanValue,
+                       homes: items(parts[1]).map { $0.forKeyword(AEKeyword(keyAEKeyData))?.stringValue })
+}
+
+/// The new note's id. Once the event is sent the note may exist, so every error says so.
+@MainActor
+private func createNote(_ script: NSAppleScript, in folderId: String, html: String, folder: String) throws -> String {
+    let (result, error) = callHandler(script, "addNote", [folderId, html])
+    if let error { throw unconfirmedNote(folder: folder, reason: addFailure(error)) }
+    // The id is pasted into the script that reads the note back, so it must be a note id and nothing more.
+    guard let id = result.stringValue, isNoteId(id) else {
+        throw unconfirmedNote(folder: folder, reason: "Notes did not return the new note's id")
+    }
+    return id
+}
+
+/// Why the make event failed, in Iris's own words and Notes' error number only: Notes' message could ask for a run again.
+func addFailure(_ error: NSDictionary) -> String {
+    let number = (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue
+    switch number {
+    case -1743: return "Iris may not control Notes; \(notesAutomationFix)"
+    case -1712: return "Notes did not answer within 30 seconds"
+    default: return "Notes reported error \(number.map(String.init) ?? "with no number")"
+    }
+}
+
+/// The error for a note sent to Notes whose creation is not confirmed.
+func unconfirmedNote(folder: String, reason: String) -> IrisError {
+    IrisError("the note may have been created in \(folder), but Notes did not confirm it (\(reason)); check the notes "
+        + "in \(folder) (iris notes list, or the notes or search_notes tool) before adding it again")
 }
 
 let notesAutomationFix = "turn on Notes under Iris in System Settings › Privacy & Security › Automation"
