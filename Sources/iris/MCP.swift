@@ -190,12 +190,10 @@ struct RPCError: Error {
     let message: String
 }
 
-/// What a tool call came to: its result, whether its command started, and whether a signal ended the
-/// command before the deadline did (the server stopping it, or a crash), when what it did is not known.
+/// What a tool call came to: its result, and whether its command started.
 struct ToolCall {
     var result: [String: Any]
     var started = false
-    var signalled = false
 }
 
 /// Stands around a tool call that passed the unknown-tool and arguments checks: it may answer without
@@ -405,26 +403,27 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
     if process.terminationStatus == 0 {
         return ToolCall(result: toolResult(out.trimmingCharacters(in: .whitespacesAndNewlines)), started: true)
     }
-    let signalled = process.terminationReason == .uncaughtSignal
     // Over stdio and HTTP alike: a write ended by a signal (the server stopping it, or a crash) may have taken effect.
-    if signalled && isHTTPWrite(name) {
+    if process.terminationReason == .uncaughtSignal && isHTTPWrite(name) {
         return ToolCall(result: toolResult("\(name) was stopped before it finished; whether it took effect is not known. "
-            + checkBeforeRepeating(tool), isError: true), started: true, signalled: true)
+            + checkBeforeRepeating(tool), isError: true), started: true)
     }
     // ArgumentParser follows a validation message with usage lines; those describe flags, not tool parameters.
     let message = err.split(separator: "\n").prefix { !$0.hasPrefix("Usage:") }.joined(separator: "\n")
     return ToolCall(result: toolResult(message.trimmingCharacters(in: .whitespacesAndNewlines), isError: true),
-                    started: true, signalled: signalled)
+                    started: true)
 }
 
-/// What to do before repeating a write whose outcome is not known, with the read tool for what it changes.
+/// What to check before repeating a write whose outcome is not known, with the read tool for what it changes.
 func checkBeforeRepeating(_ tool: Tool) -> String {
-    let check = switch tool.scope {
-    case .lists: "reminders for a reminder"
-    case .folders: "notes for a note"
-    default: "events for an event"
+    let read = switch tool.scope {
+    case .lists: "reminders"
+    case .folders: "notes"
+    default: "events"
     }
-    return "Before repeating it, check with \(check) that it was not made."
+    if tool.name.hasPrefix("add_") { return "Before repeating it, check with \(read) that it was not already made." }
+    if tool.name.hasPrefix("delete_") { return "Before repeating it, check with \(read) whether it was already deleted." }
+    return "Before repeating it, check with \(read) whether the change already took effect."
 }
 
 /// What a started child of this binary wrote, once it exits; `exited` is signalled by its termination handler.

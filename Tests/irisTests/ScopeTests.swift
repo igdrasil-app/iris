@@ -153,7 +153,11 @@ final class ScopeTests: XCTestCase {
         // Every kind of line break ends a line; an empty line is kept.
         XCTAssertEqual(noteHTML(title: "T", body: "a\nb\r\nc\rd\n\ne"),
                        "<div>T</div><div>a</div><div>b</div><div>c</div><div>d</div><div><br></div><div>e</div>")
-        XCTAssertEqual(noteHTML(title: "T", body: "a\n"), "<div>T</div><div>a</div><div><br></div>")
+        // One line break at the end is dropped; a second is an empty line.
+        XCTAssertEqual(noteHTML(title: "T", body: "a\n"), "<div>T</div><div>a</div>")
+        XCTAssertEqual(noteHTML(title: "T", body: "a\r\n"), "<div>T</div><div>a</div>")
+        XCTAssertEqual(noteHTML(title: "T", body: "a\n\n"), "<div>T</div><div>a</div><div><br></div>")
+        XCTAssertEqual(noteHTML(title: "T", body: "\n"), "<div>T</div>")
         // Spaces HTML would collapse are kept: at either end, and after another space.
         XCTAssertEqual(noteHTML(title: "T", body: " a  b "), "<div>T</div><div>&nbsp;a &nbsp;b&nbsp;</div>")
         XCTAssertEqual(noteHTML(title: "T", body: " "), "<div>T</div><div>&nbsp;</div>")
@@ -246,6 +250,43 @@ final class ScopeTests: XCTestCase {
         for tool in tools where tool.name != "add_note" && tool.scope != nil {
             XCTAssertFalse(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil, contacts: true)).command
                 .contains("--not-shared"), tool.name)
+        }
+    }
+
+    /// What is refused before the make: Recently Deleted by its name in any language of Notes' table, at the top of an
+    /// account only; a smart folder; a folder whose notes cannot all be placed; a shared folder, itself or above.
+    func testAddRefusal() {
+        let names = deletedNames(in: ["de": ["Recently Deleted": "Zuletzt gelöscht"], "ja": ["Other": "x"],
+                                      "fr": ["Recently Deleted": "Suppr. récentes"]])
+        XCTAssertEqual(names, ["Recently Deleted", "Zuletzt gelöscht", "Suppr. récentes"])
+        XCTAssertEqual(deletedNames(in: [:]), ["Recently Deleted"])
+        let clear = FolderFacts(shared: false, homes: [])
+        for name in ["Recently Deleted", "Zuletzt gelöscht", "Suppr. récentes"] {
+            XCTAssertNotNil(addRefusal(AddFolder(id: "f1", name: name, topLevel: true), clear, notShared: false,
+                                       deletedNames: names), name)
+            XCTAssertNil(addRefusal(AddFolder(id: "f1", name: name, topLevel: false), clear, notShared: false,
+                                    deletedNames: names), name)
+        }
+        // This Mac's own table names it in languages besides its own.
+        XCTAssertTrue(recentlyDeletedNames.count > 1)
+        let folder = AddFolder(id: "f1", name: "Iris Test", topLevel: true)
+        XCTAssertNil(addRefusal(folder, FolderFacts(shared: false, homes: ["f1", "f1"]), notShared: true))
+        let smart = addRefusal(folder, FolderFacts(shared: false, homes: ["f1", "f2"]), notShared: false)
+        let unknown = addRefusal(folder, FolderFacts(shared: false, homes: ["f2", nil]), notShared: false)
+        XCTAssertNotNil(smart)
+        XCTAssertNotNil(unknown)
+        XCTAssertNotEqual(smart, unknown, "a note Notes gives no folder for is not taken for a smart folder")
+        // Shared, the folder or one above it (FolderFacts.shared): refused only with notShared.
+        XCTAssertNotNil(addRefusal(folder, FolderFacts(shared: true, homes: []), notShared: true))
+        XCTAssertNil(addRefusal(folder, FolderFacts(shared: true, homes: []), notShared: false))
+    }
+
+    /// The check before repeating a write whose outcome is not known names the read tool for what it changes.
+    func testCheckBeforeRepeating() throws {
+        for (name, read) in [("add_note", "notes"), ("add_event", "events"), ("update_reminder", "reminders"),
+                             ("complete_reminder", "reminders"), ("delete_event", "events")] {
+            let tool = try XCTUnwrap(tools.first { $0.name == name })
+            XCTAssertTrue(checkBeforeRepeating(tool).contains("check with \(read) "), name)
         }
     }
 
