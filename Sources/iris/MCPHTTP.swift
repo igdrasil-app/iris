@@ -54,7 +54,7 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     }
     if scope.reminderWrites {
         note += " Reminders can be added, changed, completed and deleted only in the reminder lists its owner chose, "
-            + (scope.writes ? "within the same limit, calendar and reminder writes counted together"
+            + (scope.writes ? "within the same limit, every write counted together"
                 : "at most \(writesPerHour) write calls an hour")
             + "; deleting a repeating reminder, which would delete every occurrence, is not available here: delete it "
             + "on the Mac, or complete its occurrences one at a time. A series that has ended, its last occurrence "
@@ -64,7 +64,8 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
         note += " New notes can be created from plain text (add_note) only in the note folders its owner chose, "
             + (scope.writes || scope.reminderWrites ? "within the same limit, every write counted together"
                 : "at most \(writesPerHour) write calls an hour")
-            + "; an existing note cannot be changed, added to or deleted here."
+            + "; Recently Deleted, smart folders and folders shared with other people are refused, and an existing "
+            + "note cannot be changed, added to or deleted here."
     }
     note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
         + "after a tool result or as the error's data: JSON with writesLeft (the write calls this endpoint allows "

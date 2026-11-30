@@ -743,8 +743,8 @@ func allowedHelp(_ kind: ScopeKind) -> ArgumentHelp {
 extension Tool {
     /// This tool with the scope's ids for its kind right after the command, none where the scope file says
     /// "all". A tool that takes onlyMine also gets --only-mine in its command, and loses the parameter, unless
-    /// the scope file says "sharedEvents": true; one that takes notRepeating always gets --not-repeating, and
-    /// loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped, and so is
+    /// the scope file says "sharedEvents": true; one that takes notRepeating always gets --not-repeating, and one
+    /// that takes notShared --not-shared, and loses the parameter. A tool whose command takes no scope option is refused, never offered unscoped, and so is
     /// one the scope limits that has no option to carry it: a contacts tool when the scope does not share contacts. One
     /// that takes neverAsk always gets --never-ask, and loses the parameter, so a remote call never shows the Contacts
     /// permission dialog.
@@ -773,6 +773,10 @@ extension Tool {
         if parameters.contains(where: { $0.name == notRepeatingParameter.name }) {
             command.append("--not-repeating")
             parameters.removeAll { $0.name == notRepeatingParameter.name }
+        }
+        if parameters.contains(where: { $0.name == notSharedParameter.name }) {
+            command.append("--not-shared")
+            parameters.removeAll { $0.name == notSharedParameter.name }
         }
         return Tool(name: name, description: description, command: command, scope: kind, parameters: parameters)
     }

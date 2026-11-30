@@ -25,7 +25,7 @@ func zonedISO(_ date: Date) -> String {
     return formatter.string(from: date)
 }
 
-/// The one tool that is not a command: offered over HTTP with writes or reminder writes on, and answered by
+/// The one tool that is not a command: offered over HTTP with any write tool, and answered by
 /// the server from the guard's count. Not in `tools`, so never offered over stdio.
 let writeBudgetTool = Tool(
     name: "write_budget",

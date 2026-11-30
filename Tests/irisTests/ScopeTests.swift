@@ -127,10 +127,8 @@ final class ScopeTests: XCTestCase {
                        ScopeFile(calendars: [], folders: ["Recipes"], noteWrites: true))
         XCTAssertEqual(try parse(#"{"calendars": [], "folders": "all", "noteWrites": true}"#),
                        ScopeFile(calendars: [], folders: nil, noteWrites: true))
-        XCTAssertThrowsError(try parse(#"{"calendars": [], "folders": [], "noteWrites": true}"#)) { error in
-            XCTAssertEqual("\(error)", #""noteWrites": true needs note folders in "folders"; without them it would mean nothing"#)
-        }
         let refused = [
+            "folders []": #"{"calendars": [], "folders": [], "noteWrites": true}"#,
             "folders [], writes on": #"{"calendars": ["Work"], "folders": [], "writes": true, "noteWrites": true}"#,
             "1": #"{"calendars": [], "folders": ["Recipes"], "noteWrites": 1}"#,
             "a string": #"{"calendars": [], "folders": ["Recipes"], "noteWrites": "true"}"#,
@@ -162,6 +160,19 @@ final class ScopeTests: XCTestCase {
         // What looks like script stays text.
         XCTAssertEqual(noteHTML(title: "T", body: #"" & (do shell script "echo pwned") & ""#),
                        "<div>T</div><div>&quot; &amp; (do shell script &quot;echo pwned&quot;) &amp; &quot;</div>")
+        // A tab, which Notes turns into one space, is four no-break spaces, and a space after it is kept too.
+        XCTAssertEqual(noteHTML(title: "T", body: "a\tb\t c"),
+                       "<div>T</div><div>a&nbsp;&nbsp;&nbsp;&nbsp;b&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;c</div>")
+        // Markup inside grapheme clusters: a prepended scalar before, a combining mark after each character HTML
+        // reads. Escaped scalar by scalar, so no tag, quote or entity survives.
+        let wrapped = ["<", ">", "&", "\"", "'", " "].map { "\u{0600}" + $0 + "\u{0301}" }.joined()
+        XCTAssertEqual(noteHTML(title: wrapped, body: nil),
+                       "<div>\u{0600}&lt;\u{0301}\u{0600}&gt;\u{0301}\u{0600}&amp;\u{0301}\u{0600}&quot;\u{0301}"
+                       + "\u{0600}&#39;\u{0301}\u{0600} \u{0301}</div>")
+        let attack = noteHTML(title: "T", body: "\u{0600}<b>\u{0301}bold\u{0600}</b>\u{0301} x\u{200D}<i>\u{20DD}y")
+        let markup = attack.replacingOccurrences(of: "<div>", with: "").replacingOccurrences(of: "</div>", with: "")
+        XCTAssertFalse(markup.unicodeScalars.contains { "<>\"'".unicodeScalars.contains($0) }, attack)
+        XCTAssertNotNil(attack.range(of: "&lt;b&gt;", options: .literal), attack)
     }
 
     func testHTTPOffering() throws {
@@ -208,7 +219,7 @@ final class ScopeTests: XCTestCase {
         // Limited to the folders like the reads, with nothing pinned but the scope.
         let addNote = try XCTUnwrap(httpOffering(HTTPScope(calendars: nil, folders: ["f2", "f1"], noteWrites: true))
             .first { $0.name == "add_note" })
-        XCTAssertEqual(addNote.command, ["notes", "add", "--allowed-folders", #"["f1","f2"]"#])
+        XCTAssertEqual(addNote.command, ["notes", "add", "--allowed-folders", #"["f1","f2"]"#, "--not-shared"])
         XCTAssertEqual(addNote.scope, .folders)
         let argv = try addNote.argv(["folder": #"--allowed-folders=["f9"]"#, "title": "T", "body": "B"])
         let parsed = try NoteAdd.parse(Array(argv.dropFirst(2)))
@@ -216,13 +227,37 @@ final class ScopeTests: XCTestCase {
         XCTAssertEqual(parsed.folder, #"--allowed-folders=["f9"]"#)
     }
 
-    func testWriteNoun() {
-        XCTAssertEqual(writeNoun(HTTPScope(calendars: nil, folders: nil, writes: true)), "calendar")
-        XCTAssertEqual(writeNoun(HTTPScope(calendars: nil, folders: nil, noteWrites: true)), "note")
-        XCTAssertEqual(writeNoun(HTTPScope(calendars: nil, folders: nil, reminderWrites: true, noteWrites: true)), "reminder or note")
-        XCTAssertEqual(writeNoun(HTTPScope(calendars: nil, folders: nil, writes: true, reminderWrites: true)), "calendar or reminder")
-        XCTAssertEqual(writeNoun(HTTPScope(calendars: nil, folders: nil, writes: true, reminderWrites: true, noteWrites: true)),
-                       "calendar, reminder or note")
+    func testNotSharedIsPinnedOverHTTP() throws {
+        let add = try XCTUnwrap(tools.first { $0.name == "add_note" })
+        // Over stdio it is the caller's.
+        XCTAssertFalse(try NoteAdd.parse(Array(try add.argv(["folder": "f", "title": "T"]).dropFirst(2))).notShared)
+        for folders: Set<String>? in [nil, ["f1"]] {
+            let tool = try add.limited(to: HTTPScope(calendars: nil, folders: folders, noteWrites: true))
+            XCTAssertEqual(tool.command.last, "--not-shared")
+            XCTAssertNil((tool.definition["inputSchema"] as? [String: Any])
+                .flatMap { $0["properties"] as? [String: Any] }?["notShared"])
+            XCTAssertThrowsError(try tool.argv(["folder": "f", "title": "T", "notShared": false]))
+            for word in ["--no-not-shared", "--not-shared=false"] {
+                let parsed = try NoteAdd.parse(Array(try tool.argv(["folder": word, "title": word]).dropFirst(2)))
+                XCTAssertTrue(parsed.notShared, word)
+                XCTAssertEqual(parsed.folder, word)
+            }
+        }
+        for tool in tools where tool.name != "add_note" && tool.scope != nil {
+            XCTAssertFalse(try tool.limited(to: HTTPScope(calendars: nil, folders: nil, lists: nil, contacts: true)).command
+                .contains("--not-shared"), tool.name)
+        }
+    }
+
+    /// Once the note is sent, no error may invite sending it again: a timeout from Notes included.
+    func testUnconfirmedNoteNeverAsksToRunAgain() {
+        for number in [-1712, -1743, -1728, -10000] {
+            let reason = addFailure([NSAppleScript.errorNumber: NSNumber(value: number), NSAppleScript.errorMessage: "x"])
+            let message = "\(unconfirmedNote(folder: "Iris Test", reason: reason))"
+            XCTAssertFalse(message.contains("run this again"), message)
+            XCTAssertTrue(message.contains("may have been created"), message)
+            XCTAssertTrue(message.contains("before adding it again"), message)
+        }
     }
 
     func testEveryOfferedToolIsAReadOrGuarded() throws {
