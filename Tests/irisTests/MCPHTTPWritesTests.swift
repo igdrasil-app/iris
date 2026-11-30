@@ -85,6 +85,9 @@ final class MCPHTTPWritesTests: XCTestCase {
         }
         let limited = try guarding.call(try tool("add_event"), [:], never, marks: &marks)
         XCTAssertTrue(recordedText(limited).text.contains("limit of \(writesPerHour)"))
+        XCTAssertNotNil(recordedText(limited).text.range(of: #"about 60 minutes, at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)\."#,
+                                                         options: .regularExpression))
+        XCTAssertTrue(recordedText(limited).text.contains("\"writesLeft\":0"))
         XCTAssertEqual(marks, ["span-refused", "write-limit"])
     }
 
@@ -120,6 +123,8 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(marks, ["times-failed"])
         // Nothing left behind: the temporary file is removed when the save fails.
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["http-write-times"])
+        XCTAssertEqual(guarding.budget()?.left, writesPerHour, "never counted, not even for a moment")
+        XCTAssertTrue(recordedText(result).text.contains("\"writesLeft\":\(writesPerHour)"))
         // Not counted: once the file can be saved again, the next write is the first one.
         try FileManager.default.removeItem(at: times)
         var ran = false
@@ -153,15 +158,131 @@ final class MCPHTTPWritesTests: XCTestCase {
         XCTAssertEqual(kept as? NSDictionary, odd as NSDictionary)
     }
 
-    func testMinutesUntilNextWrite() {
+    func testUntilNextWrite() {
         let full = Array(repeating: 1000.0, count: 20)
-        XCTAssertNil(minutesUntilNextWrite(Array(full.dropFirst()), now: 1000))
-        XCTAssertEqual(minutesUntilNextWrite(full, now: 1000), 60)
-        XCTAssertEqual(minutesUntilNextWrite(full, now: 1000 + 3540), 1)      // exactly a minute left
-        XCTAssertEqual(minutesUntilNextWrite(full, now: 1000 + 3599.9), 1)    // never zero
-        XCTAssertNil(minutesUntilNextWrite(full, now: 1000 + 3600))
+        XCTAssertNil(secondsUntilNextWrite(Array(full.dropFirst()), now: 1000))
+        XCTAssertEqual(secondsUntilNextWrite(full, now: 1000), 3600)
+        XCTAssertEqual(secondsUntilNextWrite(full, now: 1000 + 3540), 60)
+        XCTAssertNil(secondsUntilNextWrite(full, now: 1000 + 3600))
         // The write that has to age out is the 20th newest, not the oldest.
-        XCTAssertEqual(minutesUntilNextWrite([0] + full, now: 1000), 60)
+        XCTAssertEqual(secondsUntilNextWrite([0] + full.map { $0 + 10 }, now: 1010), 3600)
+        XCTAssertEqual(wholeMinutes(3600), 60)
+        XCTAssertEqual(wholeMinutes(60), 1)                                   // exactly a minute left
+        XCTAssertEqual(wholeMinutes(60.1), 2)
+        XCTAssertEqual(wholeMinutes(0.1), 1)                                  // never zero
+    }
+
+    func testWriteBudget() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        // None counted: all left, no reset time.
+        XCTAssertEqual(writeBudget([], now: 1000, wallNow: wall), WriteBudget(left: 20, perHour: 20, resetAt: nil))
+        // Only the last window counts; all are free again a window after the newest, on the wall clock.
+        XCTAssertEqual(writeBudget([0, 500, 900], now: 4000, wallNow: wall),
+                       WriteBudget(left: 18, perHour: 20, resetAt: wall.addingTimeInterval(900 + 3600 - 4000)))
+        // A full hour: none left, never below 0.
+        let full = (0..<25).map { 1000 + Double($0) }
+        XCTAssertEqual(writeBudget(full, now: 1100, wallNow: wall),
+                       WriteBudget(left: 0, perHour: 20, resetAt: wall.addingTimeInterval(1024 + 3600 - 1100)))
+        XCTAssertEqual(writeBudget(full, now: 1024 + 3600, wallNow: wall).resetAt, nil)
+        // Never early: a reset at .1 or .9 of a second is the next whole second, a whole second stays.
+        XCTAssertEqual(writeBudget([900.1], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3501))
+        XCTAssertEqual(writeBudget([900.9], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3501))
+        XCTAssertEqual(writeBudget([900], now: 1000, wallNow: wall).resetAt, wall.addingTimeInterval(3500))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(writeBudget([], now: 0, wallNow: wall).json.utf8))
+            as? [String: Any])
+        XCTAssertEqual(json["writesLeft"] as? Int, 20)
+        XCTAssertTrue(json["writesResetAt"] is NSNull)
+    }
+
+    func testEveryWriteResultEndsWithTheBudget() throws {
+        let (guarding, folder) = try guarded()
+        var marks: [String] = []
+        func budget(_ result: [String: Any]) throws -> [String: Any] {
+            let parts = try XCTUnwrap(result["content"] as? [[String: Any]])
+            XCTAssertEqual(parts.count, 2)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data((parts[1]["text"] as? String ?? "").utf8)) as? [String: Any])
+        }
+        let added = try guarding.call(try tool("add_event"), [:], { ToolCall(result: toolResult("{\"id\":\"e1\"}"), started: true) },
+                                      marks: &marks)
+        XCTAssertEqual((added["content"] as? [[String: Any]])?.first?["text"] as? String, "{\"id\":\"e1\"}")
+        XCTAssertEqual(try budget(added)["writesLeft"] as? Int, writesPerHour - 1)
+        XCTAssertTrue(try budget(added)["writesResetAt"] is String)
+        // The record keeps the result without it.
+        let record = try String(contentsOf: folder.appendingPathComponent("http-writes.log"), encoding: .utf8)
+        XCTAssertFalse(record.contains("writesLeft"))
+        // A refusal carries it too; write_budget reads it without counting.
+        let refused = try guarding.call(try tool("delete_event"), ["id": "e1", "span": "future"], { ToolCall(result: [:]) },
+                                        marks: &marks)
+        XCTAssertEqual(try budget(refused)["writesLeft"] as? Int, writesPerHour - 1)
+        let read = try guarding.call(writeBudgetTool, [:], { XCTFail("a command ran"); return ToolCall(result: [:]) }, marks: &marks)
+        let readParts = try XCTUnwrap(read["content"] as? [[String: Any]])
+        XCTAssertEqual(readParts.count, 1)
+        XCTAssertNil(read["isError"])
+        let told = try XCTUnwrap(JSONSerialization.jsonObject(with: Data((readParts[0]["text"] as? String ?? "").utf8))
+            as? [String: Any])
+        XCTAssertEqual(told["writesLeft"] as? Int, writesPerHour - 1)
+        XCTAssertEqual(told["writesPerHour"] as? Int, writesPerHour)
+        XCTAssertEqual(told["writesResetAt"] as? String, try budget(added)["writesResetAt"] as? String)
+        XCTAssertEqual(try counted(folder), 1)
+        XCTAssertEqual(try guarding.call(writeBudgetTool, ["x": 1], { ToolCall(result: [:]) }, marks: &marks)["isError"] as? Bool, true)
+
+        XCTAssertEqual(try counted(folder), 1)
+    }
+
+    // Every JSON-RPC error answering a write call gets the budget as its data, as the HTTP server sends it.
+    func testWithBudgetAddsTheBudgetToWriteErrors() throws {
+        let (guarding, folder) = try guarded()
+        let offering = [try tool("add_event")]
+        func asked(_ arguments: String, _ run: @escaping () throws -> ToolCall) -> [String: Any] {
+            var marks: [String] = []
+            let line = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_event","arguments":"# + arguments + "}}"
+            let response = respond(to: line, offering: offering, guarded: { tool, arguments, _ in
+                try guarding.call(tool, arguments, run, marks: &marks)
+            })
+            return withBudget(response ?? [:], guarding.budget())
+        }
+        func data(_ response: [String: Any]) -> [String: Any]? {
+            (response["error"] as? [String: Any])?["data"] as? [String: Any]
+        }
+        // Arguments that are not an object: refused before the guard, not counted.
+        let invalid = asked("1", { XCTFail("the command ran"); return ToolCall(result: [:]) })
+        XCTAssertEqual((invalid["error"] as? [String: Any])?["code"] as? Int, -32602)
+        XCTAssertEqual(data(invalid)?["writesLeft"] as? Int, writesPerHour)
+        XCTAssertTrue(data(invalid)?["writesResetAt"] is NSNull)
+        // Thrown once counted (the server stopping): stays counted, and the budget says so.
+        let stopping = asked("{}", { throw RPCError(code: -32603, message: "the server is stopping") })
+        XCTAssertEqual((stopping["error"] as? [String: Any])?["message"] as? String, "the server is stopping")
+        XCTAssertEqual(data(stopping)?["writesLeft"] as? Int, writesPerHour - 1)
+        XCTAssertEqual(try counted(folder), 1)
+        // Data already there: an object keeps its keys and gains the budget's; anything else is left as it is.
+        let version: [String: Any] = ["error": ["code": -32022, "message": "m", "data": ["supported": ["x"], "requested": "y"]]]
+        let merged = try XCTUnwrap(data(withBudget(version, guarding.budget())))
+        XCTAssertEqual(merged["requested"] as? String, "y")
+        XCTAssertEqual(merged["writesLeft"] as? Int, writesPerHour - 1)
+        let kept: [String: Any] = ["error": ["code": 1, "message": "m", "data": "x"]]
+        XCTAssertEqual(withBudget(kept, guarding.budget()) as NSDictionary, kept as NSDictionary)
+        let result: [String: Any] = ["result": ["content": []]]
+        XCTAssertEqual(withBudget(result, guarding.budget()) as NSDictionary, result as NSDictionary)
+        XCTAssertNil(data(withBudget(["error": ["code": 1, "message": "m"]], nil)))
+    }
+
+    func testToolWithoutCommandIsRefused() throws {
+        let line = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_budget","arguments":{}}}"#
+        let error = try XCTUnwrap(respond(to: line, offering: [writeBudgetTool])?["error"] as? [String: Any])
+        XCTAssertEqual(error["code"] as? Int, -32603)
+        XCTAssertEqual(error["message"] as? String, "write_budget is not a command")
+    }
+
+    func testNoBudgetBeforeSeed() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("iris-test-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let guarding = try WriteGuard(stateDir: folder.path)
+        var marks: [String] = []
+        let early = try guarding.call(writeBudgetTool, [:], { ToolCall(result: [:]) }, marks: &marks)
+        XCTAssertEqual(early["isError"] as? Bool, true)
+        XCTAssertTrue(recordedText(early).text.contains("the server is starting"))
+        guarding.seed()
+        XCTAssertEqual(guarding.budget(), WriteBudget(left: writesPerHour, perHour: writesPerHour, resetAt: nil))
     }
 
     func testRecordedText() {

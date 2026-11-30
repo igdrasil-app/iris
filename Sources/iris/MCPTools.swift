@@ -8,7 +8,8 @@ struct Tool {
     let name: String
     let description: String
     let command: [String]
-    /// Which part of the scope limits the command; nil for none, and then the tool cannot be offered over HTTP.
+    /// Which part of the scope limits the command; nil for none, and then the tool cannot be offered over HTTP,
+    /// write_budget aside, which is no command.
     let scope: ScopeKind?
     let parameters: [Parameter]
 

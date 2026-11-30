@@ -133,6 +133,7 @@ final class ScopeTests: XCTestCase {
                         let hasLists = lists != []
                         let expected = reads + (writes ? httpWriteToolNames : []) + (hasLists ? ["reminder_lists", "reminders"] : [])
                             + (hasLists && reminderWrites ? httpReminderWriteToolNames : []) + (contacts ? ["contacts", "show_contact"] : [])
+                            + (writes || (hasLists && reminderWrites) ? ["write_budget"] : [])
                         XCTAssertEqual(Set(names), Set(expected), "\(String(describing: lists)) \(writes) \(reminderWrites) \(contacts)")
                         XCTAssertEqual(names.count, expected.count)
                     }
@@ -148,6 +149,8 @@ final class ScopeTests: XCTestCase {
 
     func testEveryOfferedToolIsAReadOrGuarded() throws {
         XCTAssertTrue(isHTTPWrite("future_write"), "a name that is not a read is guarded")
+        XCTAssertFalse(isHTTPWrite(writeBudgetTool.name), "write_budget is never counted")
+        XCTAssertFalse(tools.contains { $0.name == writeBudgetTool.name }, "write_budget is not offered over stdio")
         let reminderWrites = ["add_reminder", "update_reminder", "complete_reminder", "delete_reminder"]
         XCTAssertEqual(httpReminderWriteToolNames, reminderWrites)
         for name in httpWriteToolNames + reminderWrites {
