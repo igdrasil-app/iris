@@ -340,7 +340,7 @@ let tools: [Tool] = [
     ]),
 
     Tool(name: "append_contact",
-         description: "Add emails, phone numbers or postal addresses to an Apple Contact, after the ones it has; at least one value. Returns it as show_contact shows it. Refused, with nothing written: a value it already has (an email ignoring case, a phone number by its digits, an address by its text) or one given twice, named in the error; a person whose cards in several accounts are linked. Contacts itself can refuse a contact with a note, or that once had one, with nothing written; the error says so. An error that says the values were added means: check with show_contact before adding them again. Iris never replaces, removes or deletes anything in Contacts.",
+         description: "Add emails, phone numbers or postal addresses to an Apple Contact, after the ones it has; at least one value. Returns it as show_contact shows it. Refused, with nothing written: a value it already has (an email ignoring case, a phone number by its digits, an address by its text) or one given twice, named in the error; a person whose cards in several accounts are linked. Contacts itself refuses a contact that has a note, with nothing written; the error says so. An error that says the values were added means: check with show_contact before adding them again. Iris never replaces, removes or deletes anything in Contacts.",
          command: ["contacts", "append"], scope: .contacts, parameters: [
         Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
         Parameter(name: "emails", kind: .strings, description: "Email addresses to add.", flag: "email"),

@@ -94,7 +94,7 @@ final class ContactTests: XCTestCase {
 
     func testSaveFailure() {
         let note = NSError(domain: NSCocoaErrorDomain, code: 134092, userInfo: [NSLocalizedDescriptionKey: "faulting"])
-        let noteMessage = "Ann has a note, or had one, which Iris cannot read, so Contacts does not let Iris change it; nothing "
+        let noteMessage = "Ann has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
             + "was written — add it in Contacts on the Mac"
         XCTAssertEqual(saveFailure(note, name: "Ann"), noteMessage)
         // Wrapped by Contacts, the same.

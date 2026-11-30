@@ -185,9 +185,8 @@ struct ContactAppend: AsyncParsableCommand {
             At least one value. Refused, with nothing written: a value the contact already has, named in the error \
             (an email compared ignoring case, a phone number by its digits, an address by its text, against the \
             street or all of its parts joined with ", "), or one given twice; a person whose cards in several \
-            accounts are linked as one, since a change goes to every card. Contacts itself can refuse a contact with \
-            a note, or that once had one (error 134092), with nothing written: the error says so; add the values in \
-            Contacts on the Mac.
+            accounts are linked as one, since a change goes to every card. Contacts itself refuses a contact that has \
+            a note (error 134092), with nothing written: the error says so; add the values in Contacts on the Mac.
 
             \(writesNote)
 
@@ -313,12 +312,12 @@ func phoneDigits(_ text: String) -> String {
 }
 
 /// What Contacts' refusal to save means, never its own text: nothing was written, as far as Contacts reports. Error
-/// 134092 is the store failing to read a note Iris may not read: a card that has a note, or had one.
+/// 134092 is the store failing to read a note Iris may not read: a card that has a note.
 func saveFailure(_ error: NSError, name: String?) -> String {
     let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
     let noteFault = [error, underlying].contains { $0?.domain == NSCocoaErrorDomain && $0?.code == 134092 }
     if noteFault, let name {
-        return "\(name) has a note, or had one, which Iris cannot read, so Contacts does not let Iris change it; nothing "
+        return "\(name) has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
             + "was written — add it in Contacts on the Mac"
     }
     let what = name.map { "the change to \($0)" } ?? "the new contact"
