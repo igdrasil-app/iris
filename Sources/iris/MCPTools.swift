@@ -237,6 +237,14 @@ let tools: [Tool] = [
         Parameter(name: "id", kind: .positional, description: "Note id, from notes.", required: true),
     ]),
 
+    Tool(name: "add_note",
+         description: "Create a new Apple Note from plain text. Returns it as show_note shows it. title is its first line, which Notes takes as its name; body follows, one line of the note per line of the text. The text is stored as written: HTML or markup in it shows as typed, never as formatting. Iris cannot change, add to or delete an existing note.",
+         command: ["notes", "add"], scope: .folders, parameters: [
+        Parameter(name: "folder", kind: .string, description: "Folder id or name, from note_folders. Must name one folder; not a smart folder or Recently Deleted.", required: true),
+        Parameter(name: "title", kind: .string, description: "Title: one line, not empty.", required: true),
+        Parameter(name: "body", kind: .string, description: "The text after the title. Default: none."),
+    ]),
+
     Tool(name: "reminder_lists",
          description: "List Apple Reminders lists: id, title, writable, source, open (how many reminders in the list are not completed).",
          command: ["reminders", "lists"], scope: .lists, parameters: []),

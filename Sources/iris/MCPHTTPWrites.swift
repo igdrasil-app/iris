@@ -1,14 +1,16 @@
 import Foundation
 
 // The writes of `iris mcp --http`: the calendar writes, offered only when the scope file says "writes": true,
-// and the reminder writes, only when it says "reminderWrites": true; and the guards around both: delete_event
-// reaches one occurrence at most, delete_reminder never a repeating reminder but a finished one (its command carries
-// --not-repeating), one write of either kind runs at a time, at most `writesPerHour` write calls of both kinds
-// together reach their command in any rolling hour, counted across restarts, and every write that reached its
-// command is recorded. The scope itself is enforced by the commands.
+// the reminder writes, only when it says "reminderWrites": true, and the note write, only when it says
+// "noteWrites": true; and the guards around them all: delete_event reaches one occurrence at most, delete_reminder
+// never a repeating reminder but a finished one (its command carries --not-repeating), one write of any kind runs at
+// a time, at most `writesPerHour` write calls of every kind together reach their command in any rolling hour,
+// counted across restarts, and every write that reached its command is recorded. The scope itself is enforced by
+// the commands.
 
 let httpWriteToolNames = ["add_event", "update_event", "delete_event"]
 let httpReminderWriteToolNames = ["add_reminder", "update_reminder", "complete_reminder", "delete_reminder"]
+let httpNoteWriteToolNames = ["add_note"]
 
 /// Whether a call to this tool goes through the write guards: every tool but the reads in `httpToolNames`
 /// and write_budget, so a tool offered over HTTP that is not named a read is guarded as a write.
@@ -173,7 +175,8 @@ final class WriteGuard {
     private var times: [Double] = []
     private var seeded = false               // under `count`: until then there is no budget to tell
     private let count = NSLock()
-    /// What the writes change, as the refusals name it: "calendar", "reminder" or "calendar or reminder".
+    /// What the writes change, as the refusals name it: "calendar", "reminder", "note", or several, as in
+    /// "calendar, reminder or note" (`writeNoun`).
     let noun: String
 
     /// The folder is created owner-only when it is missing. It must be this user's, writable by no one else,
@@ -273,7 +276,11 @@ final class WriteGuard {
         var call = try run()
         guard call.started else { return call.result }
         if call.signalled {
-            let check = tool.scope == .lists ? "reminders" : "events"
+            let check = switch tool.scope {
+            case .lists: "reminders"
+            case .folders: "notes"
+            default: "events"
+            }
             call.result = toolResult("\(tool.name) was stopped before it finished; whether it took effect is not "
                 + "known. Before repeating a change, check with \(check) that it was not made.", isError: true)
         }
@@ -303,8 +310,8 @@ final class WriteGuard {
     }
 
     /// Appends one JSON line for a write that reached its command: the time, the tool, whether it is an error,
-    /// and the text the command returned. Unlike the request log this file DOES hold calendar and reminder
-    /// content, by design: for a success the text is the event or reminder as iris printed it, which is what
+    /// and the text the command returned. Unlike the request log this file DOES hold calendar, reminder and note
+    /// content, by design: for a success the text is the event, reminder or note as iris printed it, which is what
     /// makes a wrong change undoable by hand. Owner-only, with no access control list; when this line would
     /// take it past `recordCap` it keeps its newest whole lines, the newest always. Called holding `turn`.
     private func record(_ tool: String, _ result: [String: Any]) throws {

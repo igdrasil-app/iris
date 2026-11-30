@@ -4,10 +4,10 @@ import Foundation
 struct MCP: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "mcp",
-        abstract: "Serve the calendar, notes, reminders and contacts commands as MCP tools over stdio, or the read tools (and, if turned on, the calendar and reminder writes) over HTTP.",
+        abstract: "Serve the calendar, notes, reminders and contacts commands as MCP tools over stdio, or the read tools (and, if turned on, the calendar, reminder and note writes) over HTTP.",
         // Lines stay under 80 columns: help wraps at 80 when piped, and a wrapped command no longer pastes.
         discussion: """
-            Hosts start this, not people. Tools: calendars, events, add_event, update_event, delete_event, note_folders, notes, search_notes, show_note, reminder_lists, reminders, add_reminder, update_reminder, complete_reminder, delete_reminder, contacts, show_contact, with the fields of the commands. Contacts are read only, and offered over HTTP only when the scope file shares them (below). A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Each host adds iris with its own line; Claude Code, Codex and Grok CLI:
+            Hosts start this, not people. Tools: calendars, events, add_event, update_event, delete_event, note_folders, notes, search_notes, show_note, add_note, reminder_lists, reminders, add_reminder, update_reminder, complete_reminder, delete_reminder, contacts, show_contact, with the fields of the commands. add_note creates a new note; no tool changes or deletes one. Contacts are read only, and offered over HTTP only when the scope file shares them (below). A call still running after 60 seconds is stopped and returns an error, so the server keeps answering. Each host adds iris with its own line; Claude Code, Codex and Grok CLI:
 
               claude mcp add --scope user iris -- iris mcp
               codex mcp add iris -- iris mcp
@@ -45,7 +45,7 @@ struct MCP: ParsableCommand {
 
               iris mcp --http
 
-            serves the read tools (calendars, events, note_folders, notes, search_notes, show_note, reminder_lists and reminders when the scope file names reminder lists, and contacts and show_contact when it shares contacts), and the calendar and reminder writes only if the scope file turns them on (below), at http://127.0.0.1:8765/mcp, with no sessions: a request gets one JSON reply and a notification an empty 202; a request with an Expect header is refused (417). At most 16 connections and 4 tool calls at a time, and 60 seconds for a request to arrive. It prints one JSON line on stdout once it listens, then one line per request on stderr: time, methods, tool, status, duration; never arguments, results or the token. It listens on 127.0.0.1 only. Iris never makes it reachable from another machine; a proxy of your own can, and then the calendars, notes, reminders and contacts in its scope are reachable from wherever that proxy is, behind one token.
+            serves the read tools (calendars, events, note_folders, notes, search_notes, show_note, reminder_lists and reminders when the scope file names reminder lists, and contacts and show_contact when it shares contacts), and the calendar, reminder and note writes only if the scope file turns them on (below), at http://127.0.0.1:8765/mcp, with no sessions: a request gets one JSON reply and a notification an empty 202; a request with an Expect header is refused (417). At most 16 connections and 4 tool calls at a time, and 60 seconds for a request to arrive. It prints one JSON line on stdout once it listens, then one line per request on stderr: time, methods, tool, status, duration; never arguments, results or the token. It listens on 127.0.0.1 only. Iris never makes it reachable from another machine; a proxy of your own can, and then the calendars, notes, reminders and contacts in its scope are reachable from wherever that proxy is, behind one token.
 
             Every request needs the header Authorization: Bearer <token>. The token is read once at start from --token-file, by default ~/Library/Application Support/Iris/http-token: a file of yours that only you can read (mode 600), holding at least 32 characters. The server never creates it; the menu bar's Remote access switch does when there is none, and so does this:
 
@@ -78,7 +78,7 @@ struct MCP: ParsableCommand {
                 '{"calendars": ["Work"], "folders": "all", "writes": true}' \\
                 > ~/Library/Application\\ Support/Iris/http-scope)
 
-            Then add_event, update_event and delete_event are offered too, in the scope's calendars only: an event is created in, changed in, moved to or deleted from an allowed calendar, and any other answers as one that does not exist, with nothing changed. Notes stay read only, and reminders unless reminder writes are on (below). Whoever holds the token can then change those events, so the guards below are there for a mistaken or misled assistant:
+            Then add_event, update_event and delete_event are offered too, in the scope's calendars only: an event is created in, changed in, moved to or deleted from an allowed calendar, and any other answers as one that does not exist, with nothing changed. Notes and reminders stay read only unless their writes are on (below). Whoever holds the token can then change those events, so the guards below are there for a mistaken or misled assistant:
 
             update_event and delete_event then refuse, with nothing changed, an event that has anyone on it but you: an attendee, or an organizer who is not you. Changing or deleting such an event can notify them or cancel their meeting, which cannot be taken back. A change to all future occurrences of a repeating event (span future) is refused too, since the people on later occurrences cannot be checked; one occurrence at a time still works. Each call carries --only-mine, and the tools do not offer onlyMine. To let callers change and delete those events too, the scope file also says "sharedEvents": true (false or no key: refused; any other value, or true without "writes": true, stops the start):
 
@@ -94,9 +94,17 @@ struct MCP: ParsableCommand {
 
             Then add_reminder, update_reminder, complete_reminder and delete_reminder are offered too, in the scope's lists only: a reminder is added to, changed in, moved to, completed in or deleted from an allowed list, and any other answers as one that does not exist, with nothing changed. delete_reminder refuses a repeating reminder, with nothing deleted, since deleting it deletes every occurrence: each call carries --not-repeating, and the tool does not offer notRepeating. Delete such a reminder on the Mac, or complete its occurrences one at a time. A series that has ended, its last occurrence completed, has nothing left to lose and is deleted.
 
-            One write at a time, calendar and reminder writes alike; reads go on meanwhile. At most 20 write calls, calendar and reminder writes counted together, reach their command in any rolling hour, one the command refuses included; past that a call is refused and says in how many minutes, and at what time (ISO 8601), the next is possible. The budget, {"writesLeft", "writesPerHour", "writesResetAt"}, the write calls allowed now and when all are free again (null when none is counted, never early), comes with every response to a write tool call once the server has started: as a text part after a tool result, refused or not, or as the error's data. The tool write_budget, offered with any write tool, gives the same without being counted, and an error while the server is starting; it is answered by the server, not a command, and not offered over stdio. delete_event with span future is refused: a whole series is deleted on the Mac. add_event with repeat still creates a whole series in one call; changing a whole series with update_event and span future needs "sharedEvents": true.
+            Note writes are off unless the scope file says "noteWrites": true, with folders named in folders or "all"; no other key turns them on (false or no key: off; any other value, or true with folders [], stops the start):
 
-            Two files in --state-dir, by default ~/Library/Application Support/Iris, mode 600 with no access control list. The folder is created owner-only when missing; one that exists must be yours, writable by no one else and without an access control list that lets others in, or the server does not start. One server with writes or reminder writes on uses a folder at a time; a second one on the same folder does not start. http-write-times holds the times of the write calls counted in the last hour, saved before each one runs, so the limit holds across a restart; a write whose count cannot be saved is refused. The times are kept on a clock that setting the date does not move; after a restart of the Mac, those saved count as just made. A missing file counts as no writes; one that cannot be read, as a full hour. http-writes.log records each write that reached its command: time, tool, whether it failed, and the text iris returned, for a success the event or reminder as it now is, so a wrong change can be undone by hand. It holds calendar and reminder content, unlike the request log. When it passes 4 MB it is trimmed to its newest lines; the newest entry is always kept whole. When a write's outcome is not known (stopped at 60 seconds, or cut short), the caller is told to check with events or reminders before repeating it, and that is recorded too. The request log on stderr marks what the guards did, never what was written: write-busy, span-refused, write-limit, times-failed, record-failed.
+              (umask 077; echo '{"calendars": ["Work"],
+                "folders": ["Inbox"], "noteWrites": true}' \\
+                > ~/Library/Application\\ Support/Iris/http-scope)
+
+            Then add_note is offered too, in the scope's folders only: a note is created in an allowed folder, and any other answers as one that does not exist, with nothing made. It creates a new note from plain text; nothing changes, adds to or deletes an existing note, over HTTP or anywhere, since Notes' scripting rewrites a note's whole body on any change, which drops its images and turns its checklists into plain bullets.
+
+            One write at a time, calendar, reminder and note writes alike; reads go on meanwhile. At most 20 write calls, every kind counted together, reach their command in any rolling hour, one the command refuses included; past that a call is refused and says in how many minutes, and at what time (ISO 8601), the next is possible. The budget, {"writesLeft", "writesPerHour", "writesResetAt"}, the write calls allowed now and when all are free again (null when none is counted, never early), comes with every response to a write tool call once the server has started: as a text part after a tool result, refused or not, or as the error's data. The tool write_budget, offered with any write tool, gives the same without being counted, and an error while the server is starting; it is answered by the server, not a command, and not offered over stdio. delete_event with span future is refused: a whole series is deleted on the Mac. add_event with repeat still creates a whole series in one call; changing a whole series with update_event and span future needs "sharedEvents": true.
+
+            Two files in --state-dir, by default ~/Library/Application Support/Iris, mode 600 with no access control list. The folder is created owner-only when missing; one that exists must be yours, writable by no one else and without an access control list that lets others in, or the server does not start. One server with any writes on uses a folder at a time; a second one on the same folder does not start. http-write-times holds the times of the write calls counted in the last hour, saved before each one runs, so the limit holds across a restart; a write whose count cannot be saved is refused. The times are kept on a clock that setting the date does not move; after a restart of the Mac, those saved count as just made. A missing file counts as no writes; one that cannot be read, as a full hour. http-writes.log records each write that reached its command: time, tool, whether it failed, and the text iris returned, for a success the event, reminder or note as it now is, so a wrong change can be undone by hand. It holds calendar, reminder and note content, unlike the request log. When it passes 4 MB it is trimmed to its newest lines; the newest entry is always kept whole. When a write's outcome is not known (stopped at 60 seconds, or cut short), the caller is told to check with events, reminders or notes before repeating it, and that is recorded too. The request log on stderr marks what the guards did, never what was written: write-busy, span-refused, write-limit, times-failed, record-failed.
 
             Who can call it: a web page in your browser is stopped by the token, and by the refusal of every request that carries an Origin header. Another user of this Mac, and anything that arrives through your own proxy, is stopped by the token. A process running as you on this Mac is not stopped: it can read the token file, or run iris itself.
 
@@ -108,7 +116,7 @@ struct MCP: ParsableCommand {
             """
     )
 
-    @Flag(help: "Serve the read tools, and the calendar and reminder writes if the scope file turns them on, over HTTP on 127.0.0.1 instead of stdio.")
+    @Flag(help: "Serve the read tools, and the calendar, reminder and note writes if the scope file turns them on, over HTTP on 127.0.0.1 instead of stdio.")
     var http = false
 
     @Option(help: "With --http: the port. Default: 8765.")
@@ -117,10 +125,10 @@ struct MCP: ParsableCommand {
     @Option(help: "With --http: the file that holds the token. Default: ~/Library/Application Support/Iris/http-token.")
     var tokenFile: String?
 
-    @Option(help: "With --http: the file that names the calendars, note folders and reminder lists callers may read, whether they may read every contact (all or none), and whether they may change events and reminders. Default: ~/Library/Application Support/Iris/http-scope.")
+    @Option(help: "With --http: the file that names the calendars, note folders and reminder lists callers may read, whether they may read every contact (all or none), whether they may change events and reminders, and whether they may create notes. Default: ~/Library/Application Support/Iris/http-scope.")
     var scopeFile: String?
 
-    @Option(help: "With --http and writes or reminder writes on: the folder for http-writes.log and http-write-times. Default: ~/Library/Application Support/Iris.")
+    @Option(help: "With --http and any writes on: the folder for http-writes.log and http-write-times. Default: ~/Library/Application Support/Iris.")
     var stateDir: String?
 
     func validate() throws {
@@ -160,8 +168,9 @@ private let serverInfo: [String: Any] = [
 private let instructions = """
     Apple Calendar, Notes, Reminders and Contacts on this Mac. Use these tools for anything in them, not the \
     apps' windows, AppleScript or screen control; use those only when none of these tools covers the task. \
-    Notes are read only: search_notes or notes finds a note and its id; show_note gives its text unless \
-    the note is password protected. \
+    In Notes: search_notes or notes finds a note and its id; show_note gives its text unless \
+    the note is password protected; add_note, where offered, creates a new note from plain text. \
+    An existing note cannot be changed, added to or deleted. \
     Apple Reminders can be read, added, changed, completed and deleted, where reminder_lists, reminders, \
     add_reminder, update_reminder, complete_reminder and delete_reminder are offered; completing a repeating \
     reminder needs occurrence, its current due date, and it stays open, due on its next occurrence, \

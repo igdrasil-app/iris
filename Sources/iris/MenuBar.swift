@@ -613,7 +613,7 @@ enum ShareEntry: Equatable {
     case loading
 }
 
-/// A row's submenu: Off, Read Only and, for Calendar and Reminders, Read & Write, one of them ticked; then a line
+/// A row's submenu: Off, Read Only and, but for Contacts, Read & Write, one of them ticked; then a line
 /// that says which items, opening `items`: while the app shares something, and while it is off with entries it
 /// shared before remembered, which Read Only may find it cannot share again. Contacts, shared whole, has no such line. A file that cannot be read offers only its
 /// problem, never a tick that would write over it.
@@ -639,10 +639,11 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
     let writes = switch kind {
     case .calendars: file.writes
     case .lists: file.reminderWrites
-    case .folders, .contacts: false
+    case .folders: file.noteWrites
+    case .contacts: false
     }
     // As the system's radio items: choosing the one ticked changes nothing.
-    let levels: [ShareLevel] = kind == .folders || kind == .contacts ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
+    let levels: [ShareLevel] = kind == .contacts ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
     let choices = levels.map { level in
         let on = switch level {
         case .off: !shared

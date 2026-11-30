@@ -742,18 +742,21 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(lists.which, "All Lists")
         XCTAssertEqual(lines(lists.items), ["✓ All Lists", "---", "  Allow Reminders Access…"])
         XCTAssertEqual(actions(lists.choices).last, .tick(.access(.lists, .readWrite)))
-        // Notes: Off and Read Only, folders by level.
+        // Notes: Off, Read Only and Read & Write, folders by level.
         let folders = [ShareItem(id: "f1", name: "Recipes", group: "iCloud"), ShareItem(id: "f2", name: "Travel", group: "iCloud"),
                        ShareItem(id: "f3", name: "Paris", group: "iCloud", level: 1)]
         let notes = shareMenu(.folders, .file(ScopeFile(calendars: [], folders: ["f3"])), .listed(folders))
-        XCTAssertEqual(lines(notes.choices), ["  Off", "✓ Read Only"])
+        XCTAssertEqual(lines(notes.choices), ["  Off", "✓ Read Only", "  Read & Write"])
+        let writable = shareMenu(.folders, .file(ScopeFile(calendars: [], folders: ["f3"], noteWrites: true)), .listed(folders))
+        XCTAssertEqual(lines(writable.choices), ["  Off", "  Read Only", "✓ Read & Write"])
+        XCTAssertEqual(actions(writable.choices).last, .tick(.access(.folders, .readWrite)))
         XCTAssertEqual(notes.which, "1 of 3 Folders")
         XCTAssertEqual(lines(notes.items), ["  All Folders", "---", "  Recipes", "  Travel", "✓   Paris"])
         let closed = shareMenu(.folders, .file(ScopeFile(calendars: [], folders: nil)), .openNotes)
         XCTAssertEqual(closed.which, "All Folders")
         XCTAssertEqual(lines(closed.items), ["✓ All Folders", "---", "  Open Notes to Choose Folders"])
         let unasked = shareMenu(.folders, .missing, .ask(.askNotes))
-        XCTAssertEqual(lines(unasked.choices), ["✓ Off", "  Read Only"])
+        XCTAssertEqual(lines(unasked.choices), ["✓ Off", "  Read Only", "  Read & Write"])
         XCTAssertNil(unasked.which)
         // A file that cannot be read offers only its problem.
         for kind in [ScopeKind.calendars, .lists, .folders] {
@@ -811,7 +814,7 @@ final class MenuTests: XCTestCase {
         XCTAssertTrue(items.which[0].submenu === items.itemMenus[0])
         XCTAssertEqual(described(items.itemMenus[0]), ["  All Calendars", "---", "(  Loading…)"])
         XCTAssertEqual(described(items.shares[1]), ["✓ Off", "  Read Only", "  Read & Write"])
-        XCTAssertEqual(described(items.shares[2]), ["✓ Off", "  Read Only"])
+        XCTAssertEqual(described(items.shares[2]), ["✓ Off", "  Read Only", "  Read & Write"])
         // Contacts, shared whole: Off and Read Only, and no line of items, off or on.
         XCTAssertTrue(items.rows[3].submenu === items.shares[3])
         XCTAssertEqual(described(items.shares[3]), ["✓ Off", "  Read Only"])
