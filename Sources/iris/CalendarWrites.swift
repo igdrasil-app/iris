@@ -253,7 +253,7 @@ struct UpdateEvent: AsyncParsableCommand {
         if event.isAllDay, allDay != nil || start != nil || end != nil {
             (event.startDate, event.endDate) = allDayBounds(event.startDate, event.endDate)
         }
-        guard event.startDate < event.endDate else { throw IrisError("the end must be after the start") }
+        guard event.startDate < event.endDate else { throw IrisError.refusal("the end must be after the start") }
 
         try save(event, span: span, in: store)
         try emit(EventInfo(event))
@@ -296,7 +296,7 @@ struct DeleteEvent: AsyncParsableCommand {
         do {
             try store.remove(event, span: span, commit: true)
         } catch {
-            throw IrisError("delete failed: \(error.localizedDescription)")
+            throw storeFailure("delete", error)
         }
         try emit(result)
     }
@@ -339,7 +339,7 @@ func refuseShared(_ event: EKEvent, span: EKSpan, changing doing: String, _ done
 /// people can be read, and a later occurrence changed on its own can have others on it.
 func refuseUncheckedSpan(_ span: EKSpan, recurring: Bool, detached: Bool, changing doing: String, _ done: String) throws {
     guard span == .futureEvents, recurring || detached else { return }
-    throw IrisError("with only-mine on, \(doing) all future occurrences is refused, since the people on each of them "
+    throw IrisError.refusal("with only-mine on, \(doing) all future occurrences is refused, since the people on each of them "
         + "cannot be checked, so nothing was \(done). Change one occurrence at a time, or do it in Calendar on the Mac.")
 }
 
@@ -347,7 +347,7 @@ func refuseShared(organizer: Organizer?, attendees: [Attendee], changing doing: 
     let count = otherPeople(organizer: organizer, attendees: attendees)
     guard count > 0 else { return }
     let people = count == 1 ? "1 other person" : "\(count) other people"
-    throw IrisError("this event has \(people) on it, and \(doing) it would affect them, so nothing was \(done). "
+    throw IrisError.refusal("this event has \(people) on it, and \(doing) it would affect them, so nothing was \(done). "
         + "With only-mine on, only events that are the Mac owner's alone can be \(done); "
         + "this one has to be \(done) in Calendar on the Mac.")
 }
@@ -358,19 +358,19 @@ func refuseShared(organizer: Organizer?, attendees: [Attendee], changing doing: 
 func findEvent(_ id: String, occurrence: String?, span: EKSpan, in store: EKEventStore,
                allowed: Set<String>?) throws -> EKEvent {
     if id.contains("NativeStorePersistentID") {
-        throw IrisError("event has no stable id (Birthdays and similar calendars) and cannot be changed")
+        throw IrisError.refusal("event has no stable id (Birthdays and similar calendars) and cannot be changed")
     }
     // event(withIdentifier:) raises an Objective-C exception, which Swift cannot catch, when given a
     // reminder's id, also as the part after a slash; such an id names no event.
     let parts = [id] + id.split(separator: "/").map(String.init).filter { $0 != id }
     if parts.contains(where: { store.calendarItem(withIdentifier: $0) is EKReminder }) {
-        throw IrisError("no event with id \(id)")
+        throw IrisError.refusal("no event with id \(id)")
     }
     let isAllowed = { (event: EKEvent) in allowed?.contains(event.calendar.calendarIdentifier) ?? true }
-    guard let event = store.event(withIdentifier: id), isAllowed(event) else { throw IrisError("no event with id \(id)") }
-    guard event.calendar.allowsContentModifications else { throw IrisError("calendar \(event.calendar.title) is read-only") }
+    guard let event = store.event(withIdentifier: id), isAllowed(event) else { throw IrisError.refusal("no event with id \(id)") }
+    guard event.calendar.allowsContentModifications else { throw IrisError.refusal("calendar \(event.calendar.title) is read-only") }
     if event.hasRecurrenceRules, occurrence == nil, span != .futureEvents {
-        throw IrisError("recurring event; pass --occurrence <date> to change one occurrence, or --span future to change the whole series")
+        throw IrisError.refusal("recurring event; pass --occurrence <date> to change one occurrence, or --span future to change the whole series")
     }
     guard let occurrence else { return event }
 
@@ -386,10 +386,10 @@ func findEvent(_ id: String, occurrence: String?, span: EKSpan, in store: EKEven
     let nearest: EKEvent
     switch nearestStart(candidates.map(\.startDate), to: date) {
     case .none:
-        throw IrisError("no occurrence of \(id) on \(iso(dayStart).prefix(10))")
+        throw IrisError.refusal("no occurrence of \(id) on \(iso(dayStart).prefix(10))")
     case .tie:
         // EventKit lists events in no promised order, so taking either could change a different one each time.
-        throw IrisError("more than one occurrence of \(id) on \(iso(dayStart).prefix(10)) is equally near \(occurrence), "
+        throw IrisError.refusal("more than one occurrence of \(id) on \(iso(dayStart).prefix(10)) is equally near \(occurrence), "
             + "so nothing was changed. If their starts differ, give --occurrence the exact start of the one you "
             + "mean; if they start together, use the id of the occurrence that was changed on its own, as "
             + "`iris calendar events` shows it.")
@@ -398,7 +398,7 @@ func findEvent(_ id: String, occurrence: String?, span: EKSpan, in store: EKEven
     }
     // Checked on the occurrence itself too, not only on its series.
     guard nearest.calendar.allowsContentModifications else {
-        throw IrisError("calendar \(nearest.calendar.title) is read-only")
+        throw IrisError.refusal("calendar \(nearest.calendar.title) is read-only")
     }
     return nearest
 }
@@ -420,8 +420,8 @@ func nearestStart(_ starts: [Date], to wanted: Date) -> NearestStart {
 /// The one writable calendar `token` names among the allowed ones; any other is not found.
 func writableCalendar(_ token: String, in store: EKEventStore, allowed: Set<String>?) throws -> EKCalendar {
     let hits = try resolveCalendars([token], among: store.calendars(for: .event), allowed: allowed) ?? []
-    guard hits.count == 1 else { throw IrisError("calendar name \(token) is ambiguous; use its id from `iris calendar calendars`") }
-    guard hits[0].allowsContentModifications else { throw IrisError("calendar \(token) is read-only") }
+    guard hits.count == 1 else { throw IrisError.refusal("calendar name \(token) is ambiguous; use its id from `iris calendar calendars`") }
+    guard hits[0].allowsContentModifications else { throw IrisError.refusal("calendar \(token) is read-only") }
     return hits[0]
 }
 
@@ -429,8 +429,13 @@ func save(_ event: EKEvent, span: EKSpan, in store: EKEventStore) throws {
     do {
         try store.save(event, span: span, commit: true)
     } catch {
-        throw IrisError("save failed: \(error.localizedDescription)")
+        throw storeFailure("save", error)
     }
+}
+
+/// A save or remove EventKit answered with an error: sent to the store, so not marked unchanged.
+func storeFailure(_ verb: String, _ error: Error) -> IrisError {
+    IrisError("\(verb) failed: \(error.localizedDescription)")
 }
 
 func setAlarms(_ minutes: [Int], on event: EKEvent) {
@@ -462,7 +467,7 @@ func supportedAvailability(_ text: String, in calendar: EKCalendar) throws -> EK
     let supported = availabilities(in: calendar.supportedEventAvailabilities)
     guard supported.contains(value) else {
         let names = supported.map(describe).joined(separator: ", ")
-        throw IrisError("calendar \(calendar.title) "
+        throw IrisError.refusal("calendar \(calendar.title) "
             + (supported.isEmpty ? "supports no availability" : "supports only availability \(names), not \(text)"))
     }
     return value

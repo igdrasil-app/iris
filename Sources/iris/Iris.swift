@@ -1,13 +1,34 @@
 import ArgumentParser
 import EventKit
+import Foundation
 
 @main
 struct Entry {
     static func main() async {
         if launchedAsApp() { runMenuBar() }
         becomeResponsible()
-        await Iris.main()
+        // Iris.main(), with the marker a write over HTTP is asked for when it changed nothing.
+        do {
+            var command = try await Iris.asyncParseAsRoot()
+            if var asyncCommand = command as? AsyncParsableCommand {
+                try await asyncCommand.run()
+            } else {
+                try command.run()
+            }
+        } catch {
+            if let line = unchangedMark(error, nonce: ProcessInfo.processInfo.environment[unchangedMarkVariable]) {
+                try? FileHandle.standardError.write(contentsOf: Data((line + "\n").utf8))
+            }
+            Iris.exit(withError: error)
+        }
     }
+}
+
+/// The line that says a command changed nothing: for an `IrisError` marked unchanged, when the server gave a nonce.
+func unchangedMark(_ error: Error, nonce: String?) -> String? {
+    guard (error as? IrisError)?.unchanged == true, let nonce, !nonce.isEmpty, !nonce.contains(where: \.isNewline)
+    else { return nil }
+    return unchangedLine(nonce)
 }
 
 struct Iris: AsyncParsableCommand {

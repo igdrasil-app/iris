@@ -1,3 +1,6 @@
+import ArgumentParser
+import Contacts
+import EventKit
 import XCTest
 @testable import iris
 
@@ -297,6 +300,116 @@ final class MCPHTTPWritesTests: XCTestCase {
         for result in odd {
             let (error, text) = recordedText(result)
             XCTAssertTrue(error && text.hasPrefix("unexpected result: "), "\(result)")
+        }
+    }
+
+    // A call the command refused before any change is given back; one that may have changed something is not.
+    func testRefundDecision() {
+        XCTAssertTrue(endedUnchanged(.exit, 64, marked: false), "a usage error")
+        XCTAssertTrue(endedUnchanged(.exit, 1, marked: true), "the marker")
+        XCTAssertFalse(endedUnchanged(.exit, 1, marked: false), "an error without the marker")
+        XCTAssertFalse(endedUnchanged(.uncaughtSignal, 15, marked: true), "stopped by a signal, marker or not")
+        XCTAssertFalse(endedUnchanged(.uncaughtSignal, 64, marked: false))
+        XCTAssertFalse(endedUnchanged(.exit, 0, marked: true), "a success")
+    }
+
+    // The marker line is the nonce's alone, taken out whole; text a caller put in an error is never taken for it.
+    func testUnchangedMarkIsTakenOut() {
+        let nonce = "N1"
+        let errors = "@unchanged N1\nError: no event with id @unchanged x\n@unchanged N2\n"
+        let (text, marked) = takingUnchangedMark(errors, nonce: nonce)
+        XCTAssertTrue(marked)
+        XCTAssertEqual(text, "Error: no event with id @unchanged x\n@unchanged N2\n")
+        XCTAssertFalse(takingUnchangedMark("Error: x\n@unchanged N2\n", nonce: nonce).marked)
+        XCTAssertTrue(takingUnchangedMark(errors, nonce: nil) == (errors, false), "not asked for, left alone")
+        // What the command prints: only for a refusal before any change, and only when given a nonce.
+        XCTAssertEqual(unchangedMark(IrisError.refusal("no event with id x"), nonce: nonce), "@unchanged N1")
+        XCTAssertNil(unchangedMark(IrisError("save failed: x"), nonce: nonce))
+        XCTAssertNil(unchangedMark(IrisError.refusal("x"), nonce: nil))
+        XCTAssertNil(unchangedMark(IrisError.refusal("x"), nonce: "a\nb"))
+        XCTAssertNil(unchangedMark(ValidationError("x"), nonce: nonce))
+    }
+
+    func testRefusedCallIsGivenBack() throws {
+        let (guarding, folder) = try guarded()
+        var marks: [String] = []
+        let refused = try guarding.call(try tool("update_event"), [:], {
+            XCTAssertEqual(try self.counted(folder), 1, "counted before it runs")
+            return ToolCall(result: toolResult("Error: no event with id x", isError: true), started: true, unchanged: true)
+        }, marks: &marks)
+        XCTAssertEqual(try counted(folder), 0)
+        XCTAssertEqual(guarding.budget()?.left, writesPerHour)
+        XCTAssertTrue(recordedText(refused).text.hasSuffix("\"writesLeft\":\(writesPerHour),\"writesPerHour\":\(writesPerHour),\"writesResetAt\":null}"))
+        // Still recorded, as the command said it.
+        let record = try String(contentsOf: folder.appendingPathComponent("http-writes.log"), encoding: .utf8)
+        XCTAssertTrue(record.contains("no event with id x"))
+        // Arguments that make no command line never start it, and are given back too.
+        _ = try guarding.call(try tool("add_event"), [:], { ToolCall(result: toolResult("bad", isError: true)) }, marks: &marks)
+        XCTAssertEqual(try counted(folder), 0)
+        // An error that may have come after a change stays counted.
+        _ = try guarding.call(try tool("add_event"), [:], { ToolCall(result: toolResult("save failed", isError: true), started: true) },
+                              marks: &marks)
+        XCTAssertEqual(try counted(folder), 1)
+        XCTAssertEqual(marks, ["refunded", "refunded"])
+    }
+
+    func testRefusedCallsHaveTheirOwnLimit() throws {
+        let (guarding, folder) = try guarded()
+        var marks: [String] = []
+        let refusing: () throws -> ToolCall = { ToolCall(result: toolResult("no", isError: true), started: true, unchanged: true) }
+        for _ in 0..<refusalsPerHour {
+            _ = try guarding.call(try tool("update_event"), [:], refusing, marks: &marks)
+        }
+        let never: () throws -> ToolCall = { XCTFail("the command ran"); return ToolCall(result: [:]) }
+        let limited = try guarding.call(try tool("add_event"), [:], never, marks: &marks)
+        let text = recordedText(limited).text
+        XCTAssertTrue(text.hasPrefix("Too many refused write calls this hour: \(refusalsPerHour) calendar write calls"), text)
+        XCTAssertNotNil(text.range(of: #"about 60 minutes, at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)\."#,
+                                   options: .regularExpression))
+        XCTAssertTrue(text.contains("\"writesLeft\":\(writesPerHour)"), "not counted, and the budget comes with it")
+        XCTAssertEqual(try counted(folder), 0)
+        XCTAssertEqual(marks.last, "refusal-limit")
+        XCTAssertEqual(marks.filter { $0 == "refunded" }.count, refusalsPerHour)
+        // A refusal by the limit is not itself counted as refused, and the record has none of them.
+        let records = try String(contentsOf: folder.appendingPathComponent("http-writes.log"), encoding: .utf8)
+        XCTAssertEqual(records.split(separator: "\n").count, refusalsPerHour)
+    }
+
+    // Each write command refuses before any change with an error marked unchanged, and fails after one without it.
+    func testWriteCommandsMarkOnlyRefusalsBeforeAnyChange() throws {
+        // Calendar: a calendar not found (add), only-mine, a placeholder id; a failed save or remove.
+        XCTAssertThrowsError(try resolveCalendars(["x"], among: [], allowed: nil)) {
+            XCTAssertEqual(($0 as? IrisError)?.unchanged, true)
+        }
+        XCTAssertThrowsError(try refuseShared(organizer: nil, attendees: [Attendee(name: "Bo", email: "bo@example.com",
+            status: "accepted", role: "required", type: "person", isCurrentUser: false)], changing: "changing", "changed")) {
+            XCTAssertEqual(($0 as? IrisError)?.unchanged, true)
+        }
+        XCTAssertThrowsError(try findEvent("x:NativeStorePersistentID:1", occurrence: nil, span: .thisEvent, in: EKEventStore(),
+                                           allowed: nil)) { XCTAssertEqual(($0 as? IrisError)?.unchanged, true) }
+        XCTAssertFalse(storeFailure("save", NSError(domain: "x", code: 1)).unchanged)
+        XCTAssertFalse(storeFailure("delete", NSError(domain: "x", code: 1)).unchanged)
+        // Reminders: an id or list out of scope; the same failed save or remove.
+        XCTAssertThrowsError(try findReminder("x", in: EKEventStore(), allowed: [])) {
+            XCTAssertEqual(($0 as? IrisError)?.unchanged, true)
+        }
+        XCTAssertThrowsError(try writableList("x", in: EKEventStore(), allowed: [])) {
+            XCTAssertEqual(($0 as? IrisError)?.unchanged, true)
+        }
+        // Notes: a folder not found; a note sent to Notes, or made and not read back.
+        XCTAssertTrue(noSuchFolder("x").unchanged)
+        XCTAssertFalse(unconfirmedNote(folder: "f", reason: "r").unchanged)
+        XCTAssertThrowsError(try readBack("n1", in: AddFolder(id: "f1", name: "f", topLevel: false), scoped: false) { _ in
+            throw IrisError.refusal("no note")
+        }) { XCTAssertEqual(($0 as? IrisError)?.unchanged, false) }
+        // Contacts: a card with a note and a request refused as made wrote nothing; another save error, or a read back
+        // after the save, may have.
+        let note = NSError(domain: NSCocoaErrorDomain, code: 134092)
+        XCTAssertTrue(saveFailure(note, name: "Ann", id: "C1").unchanged)
+        XCTAssertTrue(saveFailure(NSError(domain: CNErrorDomain, code: CNError.Code.recordNotWritable.rawValue), name: nil, id: nil).unchanged)
+        XCTAssertFalse(saveFailure(NSError(domain: NSCocoaErrorDomain, code: 4097), name: "Ann", id: "C1").unchanged)
+        XCTAssertThrowsError(try contactReadBack("C1", added: true) { _ in throw IrisError.refusal("x") }) {
+            XCTAssertEqual(($0 as? IrisError)?.unchanged, false)
         }
     }
 

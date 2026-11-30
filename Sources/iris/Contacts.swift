@@ -175,7 +175,7 @@ struct ContactAdd: AsyncParsableCommand {
         do {
             try store.execute(save)
         } catch {
-            throw IrisError(saveFailure(error as NSError, name: nil, id: nil))
+            throw saveFailure(error as NSError, name: nil, id: nil)
         }
         // From here on the contact exists: no error may invite adding it again.
         let id = contact.identifier
@@ -231,10 +231,10 @@ struct ContactAppend: AsyncParsableCommand {
         do {
             contact = try store.unifiedContact(withIdentifier: id, keysToFetch: contactAppendKeys)
         } catch let error as CNError where error.code == .recordDoesNotExist || error.code == .recordIdentifierInvalid {
-            throw IrisError("no contact with id \(id); see `iris contacts search`")
+            throw IrisError.refusal("no contact with id \(id); see `iris contacts search`")
         }
         guard contact.areKeysAvailable(contactAppendKeys) else {
-            throw IrisError("Contacts did not return the fields asked for; nothing was written")
+            throw IrisError.refusal("Contacts did not return the fields asked for; nothing was written")
         }
         let cardName = nonEmpty(CNContactFormatter.string(from: contact, style: .fullName) ?? "")
             ?? nonEmpty(contact.organizationName)
@@ -246,7 +246,7 @@ struct ContactAppend: AsyncParsableCommand {
         if isLinkedPerson(requested: id, unified: contact.identifier, containers: containers, cards: cards.count)
             || cards.contains(where: { showsMore(shown, than: CardValues($0)) })
             || linkedThroughCards(requested: id, person: contact.identifier, cards: namesakes) {
-            throw IrisError("\(name) is one person across several accounts (linked cards); Iris does not change linked "
+            throw IrisError.refusal("\(name) is one person across several accounts (linked cards); Iris does not change linked "
                 + "contacts, so nothing was written — change it in Contacts on the Mac")
         }
         let existing = ExistingValues(
@@ -258,10 +258,10 @@ struct ContactAppend: AsyncParsableCommand {
                 return [address.value.street, parts.compactMap { nonEmpty($0) }.joined(separator: ", ")]
             })
         if let refusal = duplicateRefusal(name, email: email, phone: phone, address: address, existing: existing) {
-            throw IrisError(refusal)
+            throw IrisError.refusal(refusal)
         }
         guard let changed = contact.mutableCopy() as? CNMutableContact else {
-            throw IrisError("Contacts could not copy \(name) to change it; nothing was written")
+            throw IrisError.refusal("Contacts could not copy \(name) to change it; nothing was written")
         }
         appendValues(to: changed, email: email, phone: phone, address: address)
         let save = CNSaveRequest()
@@ -269,7 +269,7 @@ struct ContactAppend: AsyncParsableCommand {
         do {
             try store.execute(save)
         } catch {
-            throw IrisError(saveFailure(error as NSError, name: name, id: id))
+            throw saveFailure(error as NSError, name: name, id: id)
         }
         try contactReadBack(id, added: false) { try emit(ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys))) }
     }
@@ -405,26 +405,27 @@ private let refusedBeforeWriting: Set<Int> = Set([
     .validationConfigurationError, .policyViolation,
 ].map(\.rawValue))
 
-/// What an error from the save means, never Contacts' own text. One of `refusedBeforeWriting` wrote nothing. Error 134092 is the store failing to read a note Iris
-/// may not read, a card that has a note, measured to write nothing. Any other error came once the save was sent, so
-/// whether it was saved is not known: its number, and what to check before repeating it. `id` is nil for a new contact.
-func saveFailure(_ error: NSError, name: String?, id: String?) -> String {
+/// What an error from the save means, never Contacts' own text. One of `refusedBeforeWriting` wrote nothing. Error 134092
+/// is the store failing to read a note Iris may not read, a card that has a note, measured to write nothing. Both are
+/// marked unchanged. Any other error came once the save was sent, so whether it was saved is not known: its number,
+/// and what to check before repeating it. `id` is nil for a new contact.
+func saveFailure(_ error: NSError, name: String?, id: String?) -> IrisError {
     let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
     let noteFault = [error, underlying].contains { $0?.domain == NSCocoaErrorDomain && $0?.code == 134092 }
     if noteFault, let name {
-        return "\(name) has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
-            + "was written — add it in Contacts on the Mac"
+        return IrisError.refusal("\(name) has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
+            + "was written — add it in Contacts on the Mac")
     }
     if error.domain == CNErrorDomain, refusedBeforeWriting.contains(error.code) {
-        return "Contacts refused saving \(name.map { "the change to \($0)" } ?? "the new contact") (error \(error.code)); "
-            + "nothing was written"
+        return IrisError.refusal("Contacts refused saving \(name.map { "the change to \($0)" } ?? "the new contact") (error \(error.code)); "
+            + "nothing was written")
     }
     guard let name, let id else {
-        return "Contacts answered error \(error.code) to saving the new contact; whether it was added is not known: "
-            + "check with `iris contacts search` before adding it again"
+        return IrisError("Contacts answered error \(error.code) to saving the new contact; whether it was added is not known: "
+            + "check with `iris contacts search` before adding it again")
     }
-    return "Contacts answered error \(error.code) to saving the change to \(name); whether it was saved is not known: "
-        + "check with `iris contacts show \(id)` before adding the values again"
+    return IrisError("Contacts answered error \(error.code) to saving the change to \(name); whether it was saved is not known: "
+        + "check with `iris contacts show \(id)` before adding the values again")
 }
 
 /// Reads the contact back and prints it as show does, once saved. Any failure here, the printing too, comes after the

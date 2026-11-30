@@ -84,7 +84,10 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
         + "after a tool result or as the error's data: JSON with writesLeft (the write calls this endpoint allows "
         + "now), writesPerHour and writesResetAt (when all are free again, null when none is used). write_budget "
-        + "gives the same without using one. Check it before a bulk change, and leave room to undo it."
+        + "gives the same without using one. Check it before a bulk change, and leave room to undo it. A write call "
+        + "uses one when it reached the app, or when its outcome is not known; one refused before any change (not "
+        + "found, out of scope, read only, a duplicate, invalid arguments) does not, but after \(refusalsPerHour) "
+        + "refused write calls in an hour every write call is refused until the oldest is an hour old."
     // What cannot be changed here at all.
     var readOnly: [String] = []
     if !scope.writes { readOnly.append("calendar events") }
@@ -522,7 +525,8 @@ private struct LogEntry {
     var httpMethod = "-"
     var rpcMethod = "-"
     var tool = "-"
-    /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, times-failed, record-failed.
+    /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, refusal-limit, times-failed,
+    /// refunded, refund-failed, record-failed.
     var marks: [String] = []
 }
 

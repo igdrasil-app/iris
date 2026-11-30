@@ -135,33 +135,33 @@ final class ContactTests: XCTestCase {
         let note = NSError(domain: NSCocoaErrorDomain, code: 134092, userInfo: [NSLocalizedDescriptionKey: "faulting"])
         let noteMessage = "Ann has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
             + "was written — add it in Contacts on the Mac"
-        XCTAssertEqual(saveFailure(note, name: "Ann", id: "C1"), noteMessage)
+        XCTAssertEqual(saveFailure(note, name: "Ann", id: "C1").description, noteMessage)
         // Wrapped by Contacts, the same.
         let wrapped = NSError(domain: CNErrorDomain, code: 500, userInfo: [NSUnderlyingErrorKey: note])
-        XCTAssertEqual(saveFailure(wrapped, name: "Ann", id: "C1"), noteMessage)
+        XCTAssertEqual(saveFailure(wrapped, name: "Ann", id: "C1").description, noteMessage)
         // Anything else came once the save was sent: an outcome not known, the number only, never Contacts' own text,
         // and what to check before repeating; never that nothing was written.
         let other = NSError(domain: NSCocoaErrorDomain, code: 4097, userInfo: [NSLocalizedDescriptionKey: "try again later"])
-        XCTAssertEqual(saveFailure(other, name: "Ann", id: "C1"),
+        XCTAssertEqual(saveFailure(other, name: "Ann", id: "C1").description,
                        "Contacts answered error 4097 to saving the change to Ann; whether it was saved is not known: "
                        + "check with `iris contacts show C1` before adding the values again")
-        XCTAssertEqual(saveFailure(other, name: nil, id: nil),
+        XCTAssertEqual(saveFailure(other, name: nil, id: nil).description,
                        "Contacts answered error 4097 to saving the new contact; whether it was added is not known: "
                        + "check with `iris contacts search` before adding it again")
         // A request Contacts rejects as made wrote nothing; an error it may give once writing, such as a
         // communication or data access error, is not known.
         for code in [CNError.Code.recordNotWritable, .validationTypeMismatch, .policyViolation, .recordDoesNotExist] {
-            XCTAssertEqual(saveFailure(NSError(domain: CNErrorDomain, code: code.rawValue), name: "Ann", id: "C1"),
+            XCTAssertEqual(saveFailure(NSError(domain: CNErrorDomain, code: code.rawValue), name: "Ann", id: "C1").description,
                            "Contacts refused saving the change to Ann (error \(code.rawValue)); nothing was written")
         }
         for code in [CNError.Code.communicationError, .dataAccessError] {
-            XCTAssertTrue(saveFailure(NSError(domain: CNErrorDomain, code: code.rawValue), name: nil, id: nil).contains("not known"))
+            XCTAssertTrue(saveFailure(NSError(domain: CNErrorDomain, code: code.rawValue), name: nil, id: nil).description.contains("not known"))
         }
         // The same number in another domain is no rejection.
-        XCTAssertTrue(saveFailure(NSError(domain: NSCocoaErrorDomain, code: CNError.Code.policyViolation.rawValue), name: nil, id: nil)
+        XCTAssertTrue(saveFailure(NSError(domain: NSCocoaErrorDomain, code: CNError.Code.policyViolation.rawValue), name: nil, id: nil).description
             .contains("not known"))
         for error in [other, NSError(domain: NSCocoaErrorDomain, code: 134091), note] {
-            let message = saveFailure(error, name: nil, id: nil)
+            let message = saveFailure(error, name: nil, id: nil).description
             XCTAssertFalse(message.contains("nothing was written") || message.contains("try again"), message)
         }
     }

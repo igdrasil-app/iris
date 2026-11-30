@@ -117,7 +117,7 @@ struct AddReminder: AsyncParsableCommand {
         do {
             try store.save(reminder, commit: true)
         } catch {
-            throw IrisError("save failed: \(error.localizedDescription)")
+            throw storeFailure("save", error)
         }
         try emit(Reminder(reminder, mac: mac))
     }
@@ -225,15 +225,15 @@ struct UpdateReminder: AsyncParsableCommand {
         let store = try await grantedReminderStore()
         let reminder = try findReminder(id, in: store, allowed: allowed)
         guard let current = reminder.calendar, current.allowsContentModifications else {
-            throw IrisError("list \(reminder.calendar?.title ?? "") is read-only")
+            throw IrisError.refusal("list \(reminder.calendar?.title ?? "") is read-only")
         }
         let target = try list.map { try writableList($0, in: store, allowed: allowed) }
         let repeats = reminder.hasRecurrenceRules
         if due != nil, repeats {
-            throw IrisError("this reminder repeats, and iris does not change the due date of a repeating reminder, so "
+            throw IrisError.refusal("this reminder repeats, and iris does not change the due date of a repeating reminder, so "
                 + "nothing was changed. Change it in Reminders.")
         }
-        if repeats, alarms.count > 1 { throw IrisError(oneAlarmWhenRepeating + ", so nothing was changed") }
+        if repeats, alarms.count > 1 { throw IrisError.refusal(oneAlarmWhenRepeating + ", so nothing was changed") }
         // Worked out before anything changes, so a refusal leaves the reminder as it was.
         let timed = (reminder.alarms ?? []).filter(isTimedAlarm)
         let newTimed = try newTimedAlarms(timed, currentDue: reminderDue(reminder.dueDateComponents, mac: mac)?.at,
@@ -255,7 +255,7 @@ struct UpdateReminder: AsyncParsableCommand {
         do {
             try store.save(reminder, commit: true)
         } catch {
-            throw IrisError("save failed: \(error.localizedDescription)")
+            throw storeFailure("save", error)
         }
         try emit(Reminder(reminder, mac: mac))
     }
@@ -274,18 +274,18 @@ struct UpdateReminder: AsyncParsableCommand {
         if !alarms.isEmpty {
             // validate() refused a --due without a time, so only the current due can lack one here.
             guard let newDue else {
-                throw IrisError("this reminder's due has no time, so --alarm has nothing to count from, and nothing "
+                throw IrisError.refusal("this reminder's due has no time, so --alarm has nothing to count from, and nothing "
                     + "was changed. " + (repeats ? "Give it a time in Reminders first." : "Pass --due with a time too."))
             }
             return reminderAlarms(alarms, due: newDue)
         }
         guard due != nil, !timed.isEmpty else { return nil }
         guard let newDue else {
-            throw IrisError("this reminder has alarms, and the new due has no time for them to follow, so nothing was "
+            throw IrisError.refusal("this reminder has alarms, and the new due has no time for them to follow, so nothing was "
                 + "changed. Pass --no-alarms too to remove them, or a --due with a time.")
         }
         guard let moved = movedAlarms(timed, from: currentDue, to: newDue) else {
-            throw IrisError("this reminder has an alarm at a set time, and its due has no time to count it from, so it "
+            throw IrisError.refusal("this reminder has an alarm at a set time, and its due has no time to count it from, so it "
                 + "cannot be moved, and nothing was changed. Pass --alarm to set new ones, or --no-alarms to remove them.")
         }
         return moved
@@ -389,7 +389,7 @@ struct CompleteReminder: AsyncParsableCommand {
         // Found only in an allowed list, so the list searched below for the completed occurrence is allowed too.
         let reminder = try findReminder(id, in: store, allowed: allowed)
         guard let list = reminder.calendar, list.allowsContentModifications else {
-            throw IrisError("list \(reminder.calendar?.title ?? "") is read-only")
+            throw IrisError.refusal("list \(reminder.calendar?.title ?? "") is read-only")
         }
         let repeats = reminder.hasRecurrenceRules
         let step = completionStep(repeats: repeats, completed: reminder.isCompleted, undo: undo,
@@ -397,7 +397,7 @@ struct CompleteReminder: AsyncParsableCommand {
         let completed: Bool
         switch step {
         case .refuse(let reason):
-            throw IrisError(reason)
+            throw IrisError.refusal(reason)
         case .nothing:
             return try emit(CompletedReminder(reminder: Reminder(reminder, mac: mac), completedOccurrence: nil))
         case .mark(let value):
@@ -412,7 +412,7 @@ struct CompleteReminder: AsyncParsableCommand {
         do {
             try store.save(reminder, commit: true)
         } catch {
-            throw IrisError("save failed: \(error.localizedDescription)")
+            throw storeFailure("save", error)
         }
         let saved = Reminder(reminder, mac: mac)
         var copy: Reminder? = nil
@@ -542,21 +542,21 @@ struct DeleteReminder: AsyncParsableCommand {
         let store = try await grantedReminderStore()
         let reminder = try findReminder(id, in: store, allowed: allowed)
         if notRepeating && reminder.hasRecurrenceRules && !isFinishedSeries(reminder) {
-            throw IrisError("this reminder repeats, and deleting it would delete every occurrence, so nothing was "
+            throw IrisError.refusal("this reminder repeats, and deleting it would delete every occurrence, so nothing was "
                 + "deleted. With not-repeating on, a repeating reminder is deleted only once its series has ended "
                 + "and its last occurrence is completed: delete it in Reminders on the Mac, or complete its "
                 + "occurrences one at a time.")
         }
         let list = reminder.calendar
         guard list?.allowsContentModifications == true else {
-            throw IrisError("list \(list?.title ?? "") is read-only")
+            throw IrisError.refusal("list \(list?.title ?? "") is read-only")
         }
         let result = DeletedReminder(deleted: id, title: reminder.title ?? "", list: list?.title ?? "",
                                      listId: list?.calendarIdentifier ?? "")
         do {
             try store.remove(reminder, commit: true)
         } catch {
-            throw IrisError("delete failed: \(error.localizedDescription)")
+            throw storeFailure("delete", error)
         }
         try emit(result)
     }
@@ -624,7 +624,7 @@ func dueComponents(_ text: String, mac: Calendar) throws -> DateComponents {
 func findReminder(_ id: String, in store: EKEventStore, allowed: Set<String>?) throws -> EKReminder {
     guard let reminder = store.calendarItem(withIdentifier: id) as? EKReminder,
           allowed?.contains(reminder.calendar?.calendarIdentifier ?? "") ?? true else {
-        throw IrisError("no reminder with id \(id)")
+        throw IrisError.refusal("no reminder with id \(id)")
     }
     return reminder
 }
@@ -634,11 +634,11 @@ func writableList(_ token: String, in store: EKEventStore, allowed: Set<String>?
     let (found, missing) = pick([token], from: store.calendars(for: .reminder), allowed: allowed,
                                 id: \.calendarIdentifier, name: \.title)
     guard missing.isEmpty, let hits = found else {
-        throw IrisError("no reminder list named \(token); see `iris reminders lists`")
+        throw IrisError.refusal("no reminder list named \(token); see `iris reminders lists`")
     }
     guard hits.count == 1 else {
-        throw IrisError("reminder list name \(token) is ambiguous; use its id from `iris reminders lists`")
+        throw IrisError.refusal("reminder list name \(token) is ambiguous; use its id from `iris reminders lists`")
     }
-    guard hits[0].allowsContentModifications else { throw IrisError("list \(hits[0].title) is read-only") }
+    guard hits[0].allowsContentModifications else { throw IrisError.refusal("list \(hits[0].title) is read-only") }
     return hits[0]
 }
