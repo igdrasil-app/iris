@@ -159,9 +159,11 @@ struct ContactAdd: AsyncParsableCommand {
     func run() async throws {
         let store = try await grantedContactStore(neverAsk: neverAsk)
         let contact = CNMutableContact()
-        contact.givenName = given ?? ""
-        contact.familyName = family ?? ""
-        contact.organizationName = organization ?? ""
+        contact.givenName = nonEmpty(given ?? "").map(trimmed) ?? ""
+        contact.familyName = nonEmpty(family ?? "").map(trimmed) ?? ""
+        contact.organizationName = nonEmpty(organization ?? "").map(trimmed) ?? ""
+        // With only an organization it is a company card, listed and shown by the company's name.
+        if contact.givenName.isEmpty && contact.familyName.isEmpty { contact.contactType = .organization }
         appendValues(to: contact, email: email, phone: phone, address: address)
         if let birthday { contact.birthday = try birthdayComponents(birthday) }
         let save = CNSaveRequest()
@@ -169,7 +171,7 @@ struct ContactAdd: AsyncParsableCommand {
         do {
             try store.execute(save)
         } catch {
-            throw IrisError(saveFailure(error as NSError, name: nil))
+            throw IrisError(saveFailure(error as NSError, name: nil, id: nil))
         }
         // From here on the contact exists: no error may invite adding it again.
         let id = contact.identifier
@@ -258,7 +260,7 @@ struct ContactAppend: AsyncParsableCommand {
         do {
             try store.execute(save)
         } catch {
-            throw IrisError(saveFailure(error as NSError, name: name))
+            throw IrisError(saveFailure(error as NSError, name: name, id: id))
         }
         try emit(try contactReadBack(id, added: false) { try ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys)) })
     }
@@ -307,21 +309,30 @@ func duplicateRefusal(_ name: String, email: [String], phone: [String], address:
         ?? first("address", address, existing.addresses.flatMap { $0 }) { trimmed($0).lowercased() }
 }
 
+private func trimmed(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func phoneDigits(_ text: String) -> String {
     String(text.filter { ("0"..."9").contains($0) })
 }
 
-/// What Contacts' refusal to save means, never its own text: nothing was written, as far as Contacts reports. Error
-/// 134092 is the store failing to read a note Iris may not read: a card that has a note.
-func saveFailure(_ error: NSError, name: String?) -> String {
+/// What an error from the save means, never Contacts' own text. Error 134092 is the store failing to read a note Iris
+/// may not read, a card that has a note, measured to write nothing. Any other error came once the save was sent, so
+/// whether it was saved is not known: its number, and what to check before repeating it. `id` is nil for a new contact.
+func saveFailure(_ error: NSError, name: String?, id: String?) -> String {
     let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
     let noteFault = [error, underlying].contains { $0?.domain == NSCocoaErrorDomain && $0?.code == 134092 }
     if noteFault, let name {
         return "\(name) has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
             + "was written — add it in Contacts on the Mac"
     }
-    let what = name.map { "the change to \($0)" } ?? "the new contact"
-    return "Contacts did not save \(what) (error \(error.code)); nothing was written, as far as Contacts reports"
+    guard let name, let id else {
+        return "Contacts answered error \(error.code) to saving the new contact; whether it was added is not known: "
+            + "check with `iris contacts search` before adding it again"
+    }
+    return "Contacts answered error \(error.code) to saving the change to \(name); whether it was saved is not known: "
+        + "check with `iris contacts show \(id)` before adding the values again"
 }
 
 /// The contact as show prints it, once saved. Any failure here comes after the save: the error says it was saved and
@@ -346,7 +357,6 @@ private func checkValues(email: [String], phone: [String], address: [String]) th
 
 /// The values as new entries without a label, after any the contact has.
 private func appendValues(to contact: CNMutableContact, email: [String], phone: [String], address: [String]) {
-    func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     contact.emailAddresses += email.map { CNLabeledValue(label: nil, value: trimmed($0) as NSString) }
     contact.phoneNumbers += phone.map { CNLabeledValue(label: nil, value: CNPhoneNumber(stringValue: trimmed($0))) }
     contact.postalAddresses += address.map { text in
@@ -358,11 +368,14 @@ private func appendValues(to contact: CNMutableContact, email: [String], phone: 
 
 /// YYYY-MM-DD, or --MM-DD without a year, as a real day: 29 February only in a leap year, or without one.
 func birthdayComponents(_ text: String) throws -> DateComponents {
-    let match = text.wholeMatch(of: #/(\d{4}|-)-(\d{2})-(\d{2})/#)
+    // ASCII digits only: \d also takes fullwidth and other scripts' digits.
+    let match = text.wholeMatch(of: #/([0-9]{4}|-)-([0-9]{2})-([0-9]{2})/#)
     guard let match, let month = Int(match.2), let day = Int(match.3) else {
         throw ValidationError("--birthday must be YYYY-MM-DD, or --MM-DD without a year")
     }
-    let year = Int(match.1)
+    // No year only in the --MM-DD form; year 0 is no year Contacts keeps.
+    let year = match.1 == "-" ? nil : Int(match.1)
+    if year == 0 { throw ValidationError("--birthday \(text) is not a day") }
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(identifier: "UTC")!
     // Without a year, a leap year stands in, so 29 February is a day.

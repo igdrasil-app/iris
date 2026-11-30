@@ -96,17 +96,23 @@ final class ContactTests: XCTestCase {
         let note = NSError(domain: NSCocoaErrorDomain, code: 134092, userInfo: [NSLocalizedDescriptionKey: "faulting"])
         let noteMessage = "Ann has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
             + "was written — add it in Contacts on the Mac"
-        XCTAssertEqual(saveFailure(note, name: "Ann"), noteMessage)
+        XCTAssertEqual(saveFailure(note, name: "Ann", id: "C1"), noteMessage)
         // Wrapped by Contacts, the same.
         let wrapped = NSError(domain: CNErrorDomain, code: 500, userInfo: [NSUnderlyingErrorKey: note])
-        XCTAssertEqual(saveFailure(wrapped, name: "Ann"), noteMessage)
-        // Anything else: the number only, never Contacts' own text, and nothing written as far as Contacts reports.
-        let other = NSError(domain: CNErrorDomain, code: 200, userInfo: [NSLocalizedDescriptionKey: "try again later"])
-        XCTAssertEqual(saveFailure(other, name: "Ann"),
-                       "Contacts did not save the change to Ann (error 200); nothing was written, as far as Contacts reports")
-        XCTAssertEqual(saveFailure(other, name: nil),
-                       "Contacts did not save the new contact (error 200); nothing was written, as far as Contacts reports")
-        XCTAssertEqual(saveFailure(NSError(domain: NSCocoaErrorDomain, code: 134091), name: "Ann").contains("note"), false)
+        XCTAssertEqual(saveFailure(wrapped, name: "Ann", id: "C1"), noteMessage)
+        // Anything else came once the save was sent: an outcome not known, the number only, never Contacts' own text,
+        // and what to check before repeating; never that nothing was written.
+        let other = NSError(domain: NSCocoaErrorDomain, code: 4097, userInfo: [NSLocalizedDescriptionKey: "try again later"])
+        XCTAssertEqual(saveFailure(other, name: "Ann", id: "C1"),
+                       "Contacts answered error 4097 to saving the change to Ann; whether it was saved is not known: "
+                       + "check with `iris contacts show C1` before adding the values again")
+        XCTAssertEqual(saveFailure(other, name: nil, id: nil),
+                       "Contacts answered error 4097 to saving the new contact; whether it was added is not known: "
+                       + "check with `iris contacts search` before adding it again")
+        for error in [other, NSError(domain: NSCocoaErrorDomain, code: 134091), note] {
+            let message = saveFailure(error, name: nil, id: nil)
+            XCTAssertFalse(message.contains("nothing was written") || message.contains("try again"), message)
+        }
     }
 
     /// Once saved, a failed read names the contact and never invites saving it again.
@@ -129,7 +135,9 @@ final class ContactTests: XCTestCase {
         XCTAssertEqual(try birthdayComponents("--12-25"), DateComponents(month: 12, day: 25))
         XCTAssertEqual(try birthdayComponents("--02-29"), DateComponents(month: 2, day: 29))
         XCTAssertEqual(try birthdayComponents("2024-02-29"), DateComponents(year: 2024, month: 2, day: 29))
-        for text in ["2023-02-29", "--02-30", "1990-13-01", "1990-00-10", "1990-1-4", "03-04", "-03-04", "--3-4", "1990-03-04T00:00", ""] {
+        // ASCII digits only: fullwidth and Arabic-Indic digits are refused, and so is year 0.
+        for text in ["2023-02-29", "--02-30", "1990-13-01", "1990-00-10", "1990-1-4", "03-04", "-03-04", "--3-4", "1990-03-04T00:00", "",
+                     "１９９０-０３-０４", "--０３-０４", "١٩٩٠-٠٣-٠٤", "--٠٣-٠٤", "0000-03-04", "0000-02-29"] {
             XCTAssertThrowsError(try birthdayComponents(text), text)
         }
         // What show prints reads back the same.

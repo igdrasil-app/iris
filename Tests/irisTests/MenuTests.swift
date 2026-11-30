@@ -656,6 +656,28 @@ final class MenuTests: XCTestCase {
         XCTAssertTrue(ticks.stands(ticks.count))
     }
 
+    /// Choices made while the Contacts dialog is open: the last one wins, in either order, and a tick made after the
+    /// last held choice leaves nothing to make.
+    func testLaterContactsChoiceWins() {
+        for (first, second) in [(ShareLevel.readWrite, ShareLevel.readOnly), (.readOnly, .readWrite)] {
+            var ticks = TickCount()
+            ticks.hold(.access(.contacts, first))
+            ticks.hold(.access(.contacts, second))  // chosen while the dialog for the first is open
+            XCTAssertEqual(ticks.due, .access(.contacts, second))
+            XCTAssertTrue(ticks.heldStands)
+            ticks.made()  // Off, made at once
+            XCTAssertNil(ticks.due)
+            XCTAssertFalse(ticks.heldStands)
+            ticks.release()
+            XCTAssertNil(ticks.due)
+        }
+        // Asked without a tick (Allow Contacts Access…): nothing to make.
+        var ticks = TickCount()
+        ticks.hold(nil)
+        XCTAssertNil(ticks.due)
+        XCTAssertTrue(ticks.heldStands)
+    }
+
     /// The tick waits for the answer, and is made only when access was given.
     @MainActor
     func testAfterAsking() async {

@@ -328,23 +328,27 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     /// Asks for Contacts here, where the owner is clicking, and only once it is given applies the tick; refused, nothing
     /// is written, and the row says Needs Access.
-    /// A tick held while the dialog is open is dropped when another Contacts tick was made meanwhile.
+    /// Every Contacts choice counts, one made while the dialog is open too: the last one held is applied, and none when
+    /// a tick was made after it.
     private func allowContactsAccess(then tick: ScopeTick?) {
+        contactsTicks.hold(tick)
         guard !askingContacts else { return }
         askingContacts = true
         NSApp.activate()
-        let held = contactsTicks.count
         Task {
-            defer { askingContacts = false }
+            defer {
+                askingContacts = false
+                contactsTicks.release()
+            }
             let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
-                if let tick, contactsTicks.stands(held) { change(tick) }
+                if let due = contactsTicks.due { change(due) }
             }
             readScopeFile()
             refresh()
             guard !given else { return }
             let shared = if case .file(let file) = scopeFile { file.contacts } else { false }
             showProblem("Contacts access was not given",
-                        contactsRefusedText(held: tick != nil, unchanged: contactsTicks.stands(held), shared: shared))
+                        contactsRefusedText(held: contactsTicks.due != nil, unchanged: contactsTicks.heldStands, shared: shared))
         }
     }
 
@@ -454,12 +458,28 @@ func contactsRestrictedText(shared: Bool) -> String {
         + (shared ? " Choose Off in the Contacts menu to stop sharing them." : "")
 }
 
-/// How many ticks of one app were made, so one held back (behind a permission dialog) can tell whether another came
-/// after it.
+/// How many ticks of one app were made, and the last choice held back behind a permission dialog, so it is made only
+/// when no other came after it: a later choice always wins.
 struct TickCount {
     private(set) var count = 0
+    private var held: (tick: ScopeTick?, at: Int)?
 
     mutating func made() { count += 1 }
+
+    /// A choice that waits for the dialog: it counts as made, and replaces any held before it.
+    mutating func hold(_ tick: ScopeTick?) {
+        made()
+        held = (tick, count)
+    }
+
+    /// Once the dialog is answered, nothing is held.
+    mutating func release() { held = nil }
+
+    /// Whether the last held choice is still the last choice made.
+    var heldStands: Bool { held?.at == count }
+
+    /// The tick to make once access is given: the last held, unless a tick was made after it.
+    var due: ScopeTick? { heldStands ? held?.tick : nil }
 
     /// Whether a tick held when the count was `held` may still be made: no other tick came since.
     func stands(_ held: Int) -> Bool { count == held }
@@ -750,7 +770,7 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// short of full access, Reminders denied or write only, Notes denied. Not determined is no problem for
 /// Reminders or Notes, as for the icon's dot: many people never use them with Iris; `iris reminders lists`
 /// asks for Reminders, and Allow Notes Access… under Settings for Notes. A row that looks well never asks.
-/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first. Shared, as
+/// Contacts denied or restricted is a problem; never asked is none, as Read Only or Read & Write in its submenu asks first. Shared, as
 /// `scopeFile` says, without access, the Contacts row says Needs Access and keeps its submenu, which offers Off and the
 /// way to give access, or for restricted, why there is none.
 ///

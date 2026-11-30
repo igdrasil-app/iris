@@ -428,7 +428,8 @@ func checkBeforeRepeating(_ tool: Tool) -> String {
     let read = switch tool.scope {
     case .lists: "reminders"
     case .folders: "notes"
-    case .contacts: "contacts"
+    // An added contact is found by searching; one added to shows its addresses only in show_contact.
+    case .contacts: tool.name == "add_contact" ? "contacts" : "show_contact"
     default: "events"
     }
     if tool.name.hasPrefix("add_") { return "Before repeating it, check with \(read) that it was not already made." }
