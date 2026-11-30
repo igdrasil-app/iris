@@ -111,7 +111,8 @@ struct ContactAdd: AsyncParsableCommand {
         commandName: "add",
         abstract: "Add a contact. Prints it as `iris contacts show` does.",
         discussion: """
-            At least one of --given, --family and --organization, not blank. Saved in the default account, as \
+            At least one of --given, --family and --organization, not blank, each one line. A value given twice is \
+            refused (an email compared ignoring case, a phone number by its digits, or by its last 9 when both have at least 9, so with or without its country code or trunk 0, an address by its text). Saved in the default account, as \
             Contacts sets it (Settings › General › Default Account). A year-less birthday starts with --, so it is \
             given with =: --birthday=--03-04.
 
@@ -156,9 +157,6 @@ struct ContactAdd: AsyncParsableCommand {
             if value?.contains(where: \.isNewline) == true { throw ValidationError("\(option) must be one line") }
         }
         try checkValues(email: email, phone: phone, address: address)
-        if let refusal = duplicateRefusal("the new contact", email: email, phone: phone, address: address, existing: ExistingValues()) {
-            throw ValidationError(refusal)
-        }
         if let birthday { _ = try birthdayComponents(birthday) }
     }
 
@@ -191,7 +189,7 @@ struct ContactAppend: AsyncParsableCommand {
         abstract: "Add emails, phone numbers or postal addresses to a contact. Prints it as `iris contacts show` does.",
         discussion: """
             At least one value. Refused, with nothing written: a value the contact already has, named in the error \
-            (an email compared ignoring case, a phone number by its digits, with or without its country code, an address by its text, against the \
+            (an email compared ignoring case, a phone number by its digits, or by its last 9 when both have at least 9, so with or without its country code or trunk 0, an address by its text, against the \
             street or all of its parts joined with ", "), or one given twice; a person whose cards in several \
             accounts are linked as one, since a change goes to every card. Contacts itself refuses a contact that has \
             a note (error 134092), with nothing written: the error says so; add the values in Contacts on the Mac.
@@ -238,13 +236,16 @@ struct ContactAppend: AsyncParsableCommand {
         guard contact.areKeysAvailable(contactAppendKeys) else {
             throw IrisError("Contacts did not return the fields asked for; nothing was written")
         }
-        let name = nonEmpty(CNContactFormatter.string(from: contact, style: .fullName) ?? "")
-            ?? nonEmpty(contact.organizationName) ?? "the contact \(id)"
+        let cardName = nonEmpty(CNContactFormatter.string(from: contact, style: .fullName) ?? "")
+            ?? nonEmpty(contact.organizationName)
+        let name = cardName ?? "the contact \(id)"
         let containers = try store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).count
         let cards = try separateCards(store, id)
         let shown = CardValues(contact)
+        let namesakes = try namesakeCards(store, name: cardName)
         if isLinkedPerson(requested: id, unified: contact.identifier, containers: containers, cards: cards.count)
-            || cards.contains(where: { showsMore(shown, than: CardValues($0)) }) {
+            || cards.contains(where: { showsMore(shown, than: CardValues($0)) })
+            || linkedThroughCards(requested: id, person: contact.identifier, cards: namesakes) {
             throw IrisError("\(name) is one person across several accounts (linked cards); Iris does not change linked "
                 + "contacts, so nothing was written — change it in Contacts on the Mac")
         }
@@ -284,6 +285,25 @@ private func separateCards(_ store: CNContactStore, _ id: String) throws -> [CNC
     var cards: [CNContact] = []
     try store.enumerateContacts(with: request) { card, _ in cards.append(card) }
     return cards
+}
+
+/// The cards, not unified, that Contacts finds by this name, each with the id of the person it unifies to: a card linked
+/// to another is found this way, whatever values it holds. None for a contact without a name.
+private func namesakeCards(_ store: CNContactStore, name: String?) throws -> [(id: String, person: String)] {
+    guard let name else { return [] }
+    let request = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
+    request.predicate = CNContact.predicateForContacts(matchingName: name)
+    request.unifyResults = false
+    var ids: [String] = []
+    try store.enumerateContacts(with: request) { card, _ in ids.append(card.identifier) }
+    return try ids.map { id in
+        (id, try store.unifiedContact(withIdentifier: id, keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor]).identifier)
+    }
+}
+
+/// Whether another card unifies to the same person as the id given: then the person is linked.
+func linkedThroughCards(requested: String, person: String, cards: [(id: String, person: String)]) -> Bool {
+    cards.contains { $0.id != requested && $0.person == person }
 }
 
 /// A contact's emails, phone numbers and postal addresses (each as all its parts joined), as `showsMore` compares them.
@@ -350,12 +370,13 @@ func duplicateRefusal(_ name: String, email: [String], phone: [String], address:
         ?? first("address", address, existing.addresses.flatMap { $0 }, sameText)
 }
 
-/// The same number by its digits, also when one is given with its country code and the other without: one ends with
-/// the other, of at least 7 digits.
+/// The same number by its digits; with at least 9 digits each, by the last 9, so a number with its country code and
+/// one with a trunk prefix (020 7946 0958, +44 20 7946 0958) match.
 func samePhone(_ a: String, _ b: String) -> Bool {
     let (x, y) = (phoneDigits(a), phoneDigits(b))
     if x.isEmpty || y.isEmpty { return false }
-    return x == y || (min(x.count, y.count) >= 7 && (x.hasSuffix(y) || y.hasSuffix(x)))
+    if x.count >= 9 && y.count >= 9 { return x.suffix(9) == y.suffix(9) }
+    return x == y
 }
 
 private func trimmed(_ text: String) -> String {
@@ -366,7 +387,16 @@ func phoneDigits(_ text: String) -> String {
     String(text.filter { ("0"..."9").contains($0) })
 }
 
-/// What an error from the save means, never Contacts' own text. Error 134092 is the store failing to read a note Iris
+/// Contacts' errors for a request it rejects as made: denied, unknown or read-only records, invalid values.
+private let refusedBeforeWriting: Set<Int> = Set([
+    CNError.Code.authorizationDenied, .noAccessableWritableContainers, .unauthorizedKeys, .recordDoesNotExist,
+    .insertedRecordAlreadyExists, .containmentCycle, .containmentScope, .parentRecordDoesNotExist,
+    .recordIdentifierInvalid, .recordNotWritable, .parentContainerNotWritable, .validationMultipleErrors,
+    .validationTypeMismatch,
+    .validationConfigurationError, .policyViolation,
+].map(\.rawValue))
+
+/// What an error from the save means, never Contacts' own text. One of `refusedBeforeWriting` wrote nothing. Error 134092 is the store failing to read a note Iris
 /// may not read, a card that has a note, measured to write nothing. Any other error came once the save was sent, so
 /// whether it was saved is not known: its number, and what to check before repeating it. `id` is nil for a new contact.
 func saveFailure(_ error: NSError, name: String?, id: String?) -> String {
@@ -375,6 +405,10 @@ func saveFailure(_ error: NSError, name: String?, id: String?) -> String {
     if noteFault, let name {
         return "\(name) has a note, which Iris cannot read, so Contacts does not let Iris change it; nothing "
             + "was written — add it in Contacts on the Mac"
+    }
+    if error.domain == CNErrorDomain, refusedBeforeWriting.contains(error.code) {
+        return "Contacts refused saving \(name.map { "the change to \($0)" } ?? "the new contact") (error \(error.code)); "
+            + "nothing was written"
     }
     guard let name, let id else {
         return "Contacts answered error \(error.code) to saving the new contact; whether it was added is not known: "
@@ -396,13 +430,20 @@ func contactReadBack(_ id: String, added: Bool, print: (String) throws -> Void) 
     }
 }
 
-/// Values must not be blank, and a phone number needs a digit, or two numbers without any would read as the same.
+/// Values must not be blank or more than one line, none given twice, and a phone number needs a digit, or two numbers
+/// without any would read as the same.
 private func checkValues(email: [String], phone: [String], address: [String]) throws {
     for (option, values) in [("--email", email), ("--phone", phone), ("--address", address)] {
         if values.contains(where: { nonEmpty($0) == nil }) { throw ValidationError("\(option) must not be blank") }
     }
+    for (option, values) in [("--email", email), ("--phone", phone), ("--address", address)] {
+        if values.contains(where: { $0.contains(where: \.isNewline) }) { throw ValidationError("\(option) must be one line") }
+    }
     if phone.contains(where: { phoneDigits($0).isEmpty }) { throw ValidationError("--phone needs at least one digit") }
-    if address.contains(where: { $0.contains(where: \.isNewline) }) { throw ValidationError("--address must be one line") }
+    // Given twice: two of the same would be saved.
+    if let refusal = duplicateRefusal("", email: email, phone: phone, address: address, existing: ExistingValues()) {
+        throw ValidationError(refusal)
+    }
 }
 
 /// The values as new entries without a label, after any the contact has.

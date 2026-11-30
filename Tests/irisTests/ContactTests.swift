@@ -97,11 +97,25 @@ final class ContactTests: XCTestCase {
     func testSamePhone() {
         XCTAssertTrue(samePhone("+1 (713) 555-0100", "713 555 0100"))
         XCTAssertTrue(samePhone("713 555 0100", "+1 (713) 555-0100"))
-        XCTAssertTrue(samePhone("555-0100", "+1 713 555 0100"))  // 7 digits: the local number
-        XCTAssertFalse(samePhone("50100", "+1 713 555 0100"))     // fewer than 7: only equal digits match
+        // A trunk prefix in place of the country code: the last 9 digits.
+        XCTAssertTrue(samePhone("020 7946 0958", "+44 20 7946 0958"))
+        XCTAssertTrue(samePhone("8 701 234 5678", "+7 701 234 5678"))
+        // Fewer than 9 digits on either side: only equal digits match.
+        XCTAssertFalse(samePhone("555-0100", "+1 713 555 0100"))
+        XCTAssertFalse(samePhone("555 0139", "+1 555 0139"))
+        XCTAssertTrue(samePhone("555 0139", "5550139"))
         XCTAssertTrue(samePhone("123", "1-2-3"))
         XCTAssertFalse(samePhone("+1 713 555 0100", "+1 713 555 0101"))
         XCTAssertFalse(samePhone("abc", "def"))
+    }
+
+    /// Linked, found directly: another card by the person's name unifies to the same person.
+    func testLinkedThroughCards() {
+        XCTAssertFalse(linkedThroughCards(requested: "p", person: "p", cards: []))
+        XCTAssertFalse(linkedThroughCards(requested: "p", person: "p", cards: [("p", "p")]))
+        XCTAssertFalse(linkedThroughCards(requested: "p", person: "p", cards: [("q", "q")]))  // a namesake, not linked
+        XCTAssertTrue(linkedThroughCards(requested: "u", person: "u", cards: [("c1", "u"), ("c2", "u")]))
+        XCTAssertTrue(linkedThroughCards(requested: "c1", person: "u", cards: [("c1", "u"), ("c2", "u")]))
     }
 
     func testLinkedPersonFailsClosed() {
@@ -131,6 +145,18 @@ final class ContactTests: XCTestCase {
         XCTAssertEqual(saveFailure(other, name: nil, id: nil),
                        "Contacts answered error 4097 to saving the new contact; whether it was added is not known: "
                        + "check with `iris contacts search` before adding it again")
+        // A request Contacts rejects as made wrote nothing; an error it may give once writing, such as a
+        // communication or data access error, is not known.
+        for code in [CNError.Code.recordNotWritable, .validationTypeMismatch, .policyViolation, .recordDoesNotExist] {
+            XCTAssertEqual(saveFailure(NSError(domain: CNErrorDomain, code: code.rawValue), name: "Ann", id: "C1"),
+                           "Contacts refused saving the change to Ann (error \(code.rawValue)); nothing was written")
+        }
+        for code in [CNError.Code.communicationError, .dataAccessError] {
+            XCTAssertTrue(saveFailure(NSError(domain: CNErrorDomain, code: code.rawValue), name: nil, id: nil).contains("not known"))
+        }
+        // The same number in another domain is no rejection.
+        XCTAssertTrue(saveFailure(NSError(domain: NSCocoaErrorDomain, code: CNError.Code.policyViolation.rawValue), name: nil, id: nil)
+            .contains("not known"))
         for error in [other, NSError(domain: NSCocoaErrorDomain, code: 134091), note] {
             let message = saveFailure(error, name: nil, id: nil)
             XCTAssertFalse(message.contains("nothing was written") || message.contains("try again"), message)
@@ -177,13 +203,16 @@ final class ContactTests: XCTestCase {
                           ["--given", "A\nB"], ["--given", "A", "--family", "B\r"], ["--organization", "Acme\u{2028}Inc"],
                           ["--given", "A", "--address", "1 Main St\nSpringfield"],
                           ["--given", "A", "--email", "a@b.c", "--email", "A@B.C"],
-                          ["--given", "A", "--phone", "+1 713 555 0100", "--phone", "713-555-0100"]] {
+                          ["--given", "A", "--phone", "+1 713 555 0100", "--phone", "713-555-0100"],
+                          ["--given", "A", "--email", "a@b\r.c"], ["--given", "A", "--phone", "1\n2"]] {
             XCTAssertThrowsError(try ContactAdd.parse(arguments), "\(arguments)") { error in
                 XCTAssertEqual(ContactAdd.exitCode(for: error).rawValue, 64, "\(arguments)")
             }
         }
         XCTAssertEqual(try ContactAdd.parse(["--organization", "Acme", "--birthday=--03-04"]).birthday, "--03-04")
-        for arguments in [["C1"], ["C1", "--address", " "], ["C1", "--phone", "-"]] {
+        for arguments in [["C1"], ["C1", "--address", " "], ["C1", "--phone", "-"], ["C1", "--email", "a@b.c\n"],
+                          ["C1", "--phone", "555\n0100"], ["C1", "--email", "a@b.c", "--email", "A@b.c"],
+                          ["C1", "--phone", "020 7946 0958", "--phone", "+44 20 7946 0958"], ["C1", "--address", "x", "--address", "X"]] {
             XCTAssertThrowsError(try ContactAppend.parse(arguments), "\(arguments)") { error in
                 XCTAssertEqual(ContactAppend.exitCode(for: error).rawValue, 64, "\(arguments)")
             }
