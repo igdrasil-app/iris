@@ -25,7 +25,7 @@ struct RemoteStatus: ParsableCommand {
 
             scopeFile: path, the file read (--scope-file, or the default a server uses); modified, when it was last changed, null when it cannot be read; usable, true when a server started now with it would start, false when it would stop, null when that cannot be told without asking for a permission; problem, why, in the words a server would stop with, or why it was not checked; else null.
 
-            calendar, notes, reminders, contacts: what the scope file allows in each app, null when the file cannot be read as a scope file. access is none, read, or read and write. calendars, folders or lists is "all", or the names of those in scope as they are called now (an entry written as an id shows the current name), null when they could not be looked up; count is how many, null for "all". A file without lists allows no reminders. Contacts are shared whole: access read with contacts "all", or none with contacts [] and count 0, without looking anything up, so Contacts access is not checked here. Calendar also has eventsWithOtherPeople: whether events that have anyone but you on them can be changed and deleted ("sharedEvents": true). With "writes": true and calendars [], calendar access is none, though the write tools are still offered and find nothing.
+            calendar, notes, reminders, contacts: what the scope file allows in each app, null when the file cannot be read as a scope file. access is none, read, or read and write. calendars, folders or lists is "all", or the names of those in scope as they are called now (an entry written as an id shows the current name), null when they could not be looked up; count is how many, null for "all". A file without lists allows no reminders. Contacts are shared whole: access read with contacts "all", read and write with "contactWrites": true as well, or none with contacts [] and count 0, without looking anything up, so Contacts access is not checked here. Calendar also has eventsWithOtherPeople: whether events that have anyone but you on them can be changed and deleted ("sharedEvents": true). With "writes": true and calendars [], calendar access is none, though the write tools are still offered and find nothing.
 
             writesPerHour: null when no write is on; else limit, the write calls allowed in any rolling hour, and counts, which writes share it.
 
@@ -175,7 +175,7 @@ func accessWord(_ kind: ScopeKind, _ file: ScopeFile) -> String {
     case .calendars: file.calendars?.isEmpty == true ? "none" : file.writes ? "read and write" : "read"
     case .folders: file.folders?.isEmpty == true ? "none" : file.noteWrites ? "read and write" : "read"
     case .lists: file.lists?.isEmpty == true ? "none" : file.reminderWrites ? "read and write" : "read"
-    case .contacts: file.contacts ? "read" : "none"
+    case .contacts: !file.contacts ? "none" : file.contactWrites ? "read and write" : "read"
     }
 }
 
@@ -212,6 +212,7 @@ private func writesCounted(_ file: ScopeFile) -> String? {
     if file.writes { kinds.append("calendar") }
     if file.reminderWrites { kinds.append("reminder") }
     if file.noteWrites { kinds.append("note") }
+    if file.contactWrites { kinds.append("contact") }
     guard let last = kinds.popLast() else { return nil }
     return kinds.isEmpty ? "\(last) writes" : kinds.joined(separator: ", ") + " and \(last) writes together"
 }

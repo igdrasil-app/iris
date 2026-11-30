@@ -59,7 +59,6 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     }
     private var timer: Timer?
     private var contactsTicks = TickCount()
-    private var askingContacts = false  // one Contacts permission dialog at a time
 
     override init() {
         super.init()
@@ -328,23 +327,24 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     /// Asks for Contacts here, where the owner is clicking, and only once it is given applies the tick; refused, nothing
     /// is written, and the row says Needs Access.
-    /// A tick held while the dialog is open is dropped when another Contacts tick was made meanwhile.
+    /// Every Contacts choice counts, one made while the dialog is open too: the last one held is applied, and none when
+    /// a tick was made after it.
+    /// The ask ends before the refusal alert is shown, so a choice made while the alert is up starts a new one.
     private func allowContactsAccess(then tick: ScopeTick?) {
-        guard !askingContacts else { return }
-        askingContacts = true
+        guard contactsTicks.ask(tick) else { return }
         NSApp.activate()
-        let held = contactsTicks.count
         Task {
-            defer { askingContacts = false }
             let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
-                if let tick, contactsTicks.stands(held) { change(tick) }
+                if let due = contactsTicks.due { change(due) }
             }
+            let held = contactsTicks.due != nil
+            let unchanged = contactsTicks.heldStands
+            contactsTicks.answered()
             readScopeFile()
             refresh()
             guard !given else { return }
             let shared = if case .file(let file) = scopeFile { file.contacts } else { false }
-            showProblem("Contacts access was not given",
-                        contactsRefusedText(held: tick != nil, unchanged: contactsTicks.stands(held), shared: shared))
+            showProblem("Contacts access was not given", contactsRefusedText(held: held, unchanged: unchanged, shared: shared))
         }
     }
 
@@ -437,12 +437,12 @@ private func listShareItems(_ kind: ScopeKind) -> [ShareItem]? {
     return (try? listWithoutAsking(arguments)).flatMap { shareItems(kind, $0) }
 }
 
-/// The alert when Contacts access is refused from the menu. A held Read Only shared nothing; asked from a Contacts
+/// The alert when Contacts access is refused from the menu. A held Read Only or Read & Write shared nothing; asked from a Contacts
 /// that is shared, it stays shared, which the alert says only while no Contacts tick came since and the file still
 /// shares them.
 func contactsRefusedText(held: Bool, unchanged: Bool, shared: Bool) -> String {
     let allow = "To allow it, turn Iris on under System Settings › Privacy & Security › Contacts"
-    if held { return "Nothing was shared. \(allow), then choose Read Only for Contacts again." }
+    if held { return "Nothing was shared. \(allow), then choose Read Only or Read & Write for Contacts again." }
     guard unchanged && shared else { return "\(allow)." }
     return "Contacts stay shared, but cannot be read until Iris is given access. \(allow). To stop sharing them, "
         + "choose Off in the Contacts menu."
@@ -454,15 +454,35 @@ func contactsRestrictedText(shared: Bool) -> String {
         + (shared ? " Choose Off in the Contacts menu to stop sharing them." : "")
 }
 
-/// How many ticks of one app were made, so one held back (behind a permission dialog) can tell whether another came
-/// after it.
+/// How many ticks of one app were made, whether its permission dialog is open, and the last choice held back behind
+/// it, so it is made only when no other came after it: a later choice always wins.
 struct TickCount {
     private(set) var count = 0
+    private(set) var asking = false  // one dialog at a time
+    private var held: (tick: ScopeTick?, at: Int)?
 
     mutating func made() { count += 1 }
 
-    /// Whether a tick held when the count was `held` may still be made: no other tick came since.
-    func stands(_ held: Int) -> Bool { count == held }
+    /// A choice that waits for the dialog: it counts as made, and replaces any held before it. Whether a dialog is to
+    /// be shown for it: none while one is open.
+    mutating func ask(_ tick: ScopeTick?) -> Bool {
+        made()
+        held = (tick, count)
+        defer { asking = true }
+        return !asking
+    }
+
+    /// The dialog was answered: nothing is held, and the next choice asks again.
+    mutating func answered() {
+        held = nil
+        asking = false
+    }
+
+    /// Whether the last held choice is still the last choice made.
+    var heldStands: Bool { held?.at == count }
+
+    /// The tick to make once access is given: the last held, unless a tick was made after it.
+    var due: ScopeTick? { heldStands ? held?.tick : nil }
 }
 
 /// Runs `apply` only when `request`, which asks for a permission, answers that it was given; a refusal, as false or
@@ -613,7 +633,7 @@ enum ShareEntry: Equatable {
     case loading
 }
 
-/// A row's submenu: Off, Read Only and, but for Contacts, Read & Write, one of them ticked; then a line
+/// A row's submenu: Off, Read Only and Read & Write, one of them ticked; then a line
 /// that says which items, opening `items`: while the app shares something, and while it is off with entries it
 /// shared before remembered, which Read Only may find it cannot share again. Contacts, shared whole, has no such line. A file that cannot be read offers only its
 /// problem, never a tick that would write over it.
@@ -640,18 +660,18 @@ func shareMenu(_ kind: ScopeKind, _ state: ScopeFileState, _ source: ShareSource
     case .calendars: file.writes
     case .lists: file.reminderWrites
     case .folders: file.noteWrites
-    case .contacts: false
+    case .contacts: file.contactWrites
     }
     // As the system's radio items: choosing the one ticked changes nothing.
-    let levels: [ShareLevel] = kind == .contacts ? [.off, .readOnly] : [.off, .readOnly, .readWrite]
+    let levels: [ShareLevel] = [.off, .readOnly, .readWrite]
     let choices = levels.map { level in
         let on = switch level {
         case .off: !shared
         case .readOnly: shared && !writes
         case .readWrite: shared && writes
         }
-        // Contacts never asked: Read Only asks first, here, so no remote call ever has to.
-        if kind == .contacts, level == .readOnly, case .ask(let action) = source {
+        // Contacts never asked: Read Only and Read & Write ask first, here, so no remote call ever has to.
+        if kind == .contacts, level != .off, case .ask(let action) = source {
             return ShareEntry.choice(level.title, on: on, .askThen(action, .access(kind, level)))
         }
         return ShareEntry.choice(level.title, on: on, .tick(.access(kind, level)))
@@ -750,7 +770,7 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// short of full access, Reminders denied or write only, Notes denied. Not determined is no problem for
 /// Reminders or Notes, as for the icon's dot: many people never use them with Iris; `iris reminders lists`
 /// asks for Reminders, and Allow Notes Access… under Settings for Notes. A row that looks well never asks.
-/// Contacts denied or restricted is a problem; never asked is none, as Read Only in its submenu asks first. Shared, as
+/// Contacts denied or restricted is a problem; never asked is none, as Read Only or Read & Write in its submenu asks first. Shared, as
 /// `scopeFile` says, without access, the Contacts row says Needs Access and keeps its submenu, which offers Off and the
 /// way to give access, or for restricted, why there is none.
 ///

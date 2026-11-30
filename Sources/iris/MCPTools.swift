@@ -311,7 +311,7 @@ let tools: [Tool] = [
 
     // Over HTTP only when the scope file says "contacts": "all"; contacts are shared whole, so no ids are passed.
     Tool(name: "contacts",
-         description: "Find Apple Contacts, read only: id, name, givenName, familyName, organization, emails, phones; every key always there, null when empty. name is the full name as Contacts shows it, for a company card the company, else the first email or phone. emails and phones: [] or [{label, value}], label home, work, mobile and so on, or null. A query with @ matches a whole email address, ignoring case (not part of one); digits, spaces and + - ( ) . with at least 3 digits match a phone number, best given with + and its country code (+1 713 555 0100), as numbers are usually kept that way; anything else matches a name, which can hold several words. Sorted by name ignoring case, then id.",
+         description: "Find Apple Contacts: id, name, givenName, familyName, organization, emails, phones; every key always there, null when empty. name is the full name as Contacts shows it, for a company card the company, else the first email or phone. emails and phones: [] or [{label, value}], label home, work, mobile and so on, or null. A query with @ matches a whole email address, ignoring case (not part of one); digits, spaces and + - ( ) . with at least 3 digits match a phone number, best given with + and its country code (+1 713 555 0100), as numbers are usually kept that way; anything else matches a name, which can hold several words. Sorted by name ignoring case, then id.",
          command: ["contacts", "search"], scope: .contacts, parameters: [
         Parameter(name: "query", kind: .positional, description: "A name, an email address or a phone number. Not empty.", required: true),
         Parameter(name: "limit", kind: .integer, description: "At most this many contacts, 1 to 200. Default: 25."),
@@ -319,9 +319,33 @@ let tools: [Tool] = [
     ]),
 
     Tool(name: "show_contact",
-         description: "Show one Apple Contact, read only: the keys of contacts, and jobTitle, nickname, addresses ([] or [{label, street, city, state, postalCode, country}]) and birthday (YYYY-MM-DD, or --MM-DD when the year is not set); every key always there, null when empty. A contact's note and image are never read.",
+         description: "Show one Apple Contact: the keys of contacts, and jobTitle, nickname, addresses ([] or [{label, street, city, state, postalCode, country}]) and birthday (YYYY-MM-DD, or --MM-DD when the year is not set); every key always there, null when empty. A contact's note and image are never read.",
          command: ["contacts", "show"], scope: .contacts, parameters: [
         Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
+        neverAskParameter,
+    ]),
+
+    // Over HTTP only when the scope file also says "contactWrites": true.
+    Tool(name: "add_contact",
+         description: "Add an Apple Contact, in the default account. Returns it as show_contact shows it. At least one of given, family and organization. A value given twice is refused (an email ignoring case, a phone number by its digits, with or without a country code of 1 to 3 digits or one trunk 0 or 8 (at least 8 digits matching)). Emails, phones and addresses get no label; an address is one line of text, kept as the street. An error that says the contact was added means: check with contacts before adding it again. Iris never replaces, removes or deletes anything in Contacts.",
+         command: ["contacts", "add"], scope: .contacts, parameters: [
+        Parameter(name: "given", kind: .string, description: "Given (first) name."),
+        Parameter(name: "family", kind: .string, description: "Family (last) name."),
+        Parameter(name: "organization", kind: .string, description: "Company or organization; a card with only this is a company card."),
+        Parameter(name: "emails", kind: .strings, description: "Email addresses. Default: none.", flag: "email"),
+        Parameter(name: "phones", kind: .strings, description: "Phone numbers, best with + and the country code. Default: none.", flag: "phone"),
+        Parameter(name: "addresses", kind: .strings, description: "Postal addresses, each one line of text, kept as the street. Default: none.", flag: "address"),
+        Parameter(name: "birthday", kind: .string, description: "YYYY-MM-DD, or --MM-DD without a year. Default: none."),
+        neverAskParameter,
+    ]),
+
+    Tool(name: "append_contact",
+         description: "Add emails, phone numbers or postal addresses to an Apple Contact, after the ones it has; at least one value. Returns it as show_contact shows it. Refused, with nothing written: a value it already has (an email ignoring case, a phone number by its digits, with or without a country code of 1 to 3 digits or one trunk 0 or 8 (at least 8 digits matching), an address by its text) or one given twice, named in the error; a person whose cards in several accounts are linked. Contacts itself refuses a contact that has a note, with nothing written; the error says so. An error that says the values were added means: check with show_contact before adding them again. Iris never replaces, removes or deletes anything in Contacts.",
+         command: ["contacts", "append"], scope: .contacts, parameters: [
+        Parameter(name: "id", kind: .positional, description: "Contact id, from contacts.", required: true),
+        Parameter(name: "emails", kind: .strings, description: "Email addresses to add.", flag: "email"),
+        Parameter(name: "phones", kind: .strings, description: "Phone numbers to add, best with + and the country code.", flag: "phone"),
+        Parameter(name: "addresses", kind: .strings, description: "Postal addresses to add, each one line of text, kept as the street.", flag: "address"),
         neverAskParameter,
     ]),
 ]

@@ -2,7 +2,7 @@ import Foundation
 
 // The writes of `iris mcp --http`: the calendar writes, offered only when the scope file says "writes": true,
 // the reminder writes, only when it says "reminderWrites": true, and the note write, only when it says
-// "noteWrites": true; and the guards around them all: delete_event reaches one occurrence at most, delete_reminder
+// "noteWrites": true, and the contact writes, only when it says "contactWrites": true; and the guards around them all: delete_event reaches one occurrence at most, delete_reminder
 // never a repeating reminder but a finished one (its command carries --not-repeating), one write of any kind runs at
 // a time, at most `writesPerHour` write calls of every kind together reach their command in any rolling hour,
 // counted across restarts, and every write that reached its command is recorded. The scope itself is enforced by
@@ -11,6 +11,7 @@ import Foundation
 let httpWriteToolNames = ["add_event", "update_event", "delete_event"]
 let httpReminderWriteToolNames = ["add_reminder", "update_reminder", "complete_reminder", "delete_reminder"]
 let httpNoteWriteToolNames = ["add_note"]
+let httpContactWriteToolNames = ["add_contact", "append_contact"]
 
 /// Whether a call to this tool goes through the write guards: every tool but the reads in `httpToolNames`
 /// and write_budget, so a tool offered over HTTP that is not named a read is guarded as a write.

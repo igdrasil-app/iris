@@ -2,7 +2,8 @@ import Foundation
 import Network
 
 /// The tools offered over HTTP: the read tools, by name, and the calendar writes (`httpWriteToolNames`), reminder
-/// writes (`httpReminderWriteToolNames`) and note write (`httpNoteWriteToolNames`) when the scope file turns them on.
+/// writes (`httpReminderWriteToolNames`), note write (`httpNoteWriteToolNames`) and contact writes
+/// (`httpContactWriteToolNames`) when the scope file turns them on.
 /// Allowlists, so a tool added to iris later stays off HTTP until it is named in one.
 let httpToolNames = ["calendars", "events", "note_folders", "notes", "search_notes", "show_note",
                      "reminder_lists", "reminders", "contacts", "show_contact"]
@@ -13,12 +14,13 @@ let defaultTokenFile = "~/Library/Application Support/Iris/http-token"
 /// The tools a server with this scope offers, each limited to it. The reminder tools, reads and writes, only
 /// when the scope names lists or says "all": a calendar or folder tool stays with none allowed and answers
 /// empty, but a scope file written before reminders came to HTTP has no lists, and offers what it did then.
-/// The contacts tools, reads, only when the scope shares contacts. add_note only when the scope names folders or
-/// says "all". write_budget with any write tool.
+/// The contacts tools, reads and writes, only when the scope shares contacts. add_note only when the scope names
+/// folders or says "all". write_budget with any write tool.
 func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
     let names = httpToolNames + (scope.writes ? httpWriteToolNames : [])
         + (scope.reminderWrites ? httpReminderWriteToolNames : [])
         + (scope.noteWrites && scope.folders?.isEmpty != true ? httpNoteWriteToolNames : [])
+        + (scope.contactWrites ? httpContactWriteToolNames : [])
     let offering = try tools
         .filter { names.contains($0.name) && !($0.scope == .lists && scope.lists?.isEmpty == true)
             && !($0.scope == .contacts && !scope.contacts) }
@@ -30,7 +32,9 @@ func httpOffering(_ scope: HTTPScope) throws -> [Tool] {
 /// or list of the scope.
 private func scopeNote(_ offering: [Tool]) -> String {
     let kinds = offering.contains { $0.scope == .lists } ? "calendars, note folders and reminder lists" : "calendars and note folders"
-    let contacts = offering.contains { $0.scope == .contacts } ? " Contacts are read only, and every contact is available." : ""
+    let contactsWritable = offering.contains { httpContactWriteToolNames.contains($0.name) }
+    let contacts = !offering.contains { $0.scope == .contacts } ? ""
+        : contactsWritable ? " Every contact is available." : " Contacts are read only, and every contact is available."
     return " Only the \(kinds) its owner chose are available here; any other does not exist for this endpoint." + contacts
 }
 
@@ -39,7 +43,7 @@ private func readOnlyNote(_ offering: [Tool]) -> String {
         + "and cannot create, change or delete anything." + scopeNote(offering)
 }
 
-/// For a server with calendar, reminder or note writes on, or several.
+/// For a server with calendar, reminder, note or contact writes on, or several.
 private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     let notesWritable = offering.contains { httpNoteWriteToolNames.contains($0.name) }
     var note = " This endpoint offers \(offering.map(\.name).joined(separator: ", "))."
@@ -68,6 +72,15 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
             + "with other people are refused, and an existing "
             + "note cannot be changed, added to or deleted here."
     }
+    if offering.contains(where: { httpContactWriteToolNames.contains($0.name) }) {
+        note += " Contacts can be added (add_contact), and emails, phone numbers and postal addresses added to one "
+            + "(append_contact), "
+            + (scope.writes || scope.reminderWrites || notesWritable ? "within the same limit, every write counted together"
+                : "at most \(writesPerHour) write calls an hour")
+            + "; a value a contact already has and a person whose cards in several accounts are linked are refused, "
+            + "Contacts itself can refuse a contact with a note, and nothing in a contact can be replaced, removed or "
+            + "deleted here."
+    }
     note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
         + "after a tool result or as the error's data: JSON with writesLeft (the write calls this endpoint allows "
         + "now), writesPerHour and writesResetAt (when all are free again, null when none is used). write_budget "
@@ -82,12 +95,13 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     return note + " " + things.prefix(1).uppercased() + things.dropFirst() + " are read only." + scopeNote(offering)
 }
 
-/// What the write guards' refusals say the writes change: "calendar", "reminder or note", "calendar, reminder or note".
+/// What the write guards' refusals say the writes change: "calendar", "reminder or note", "calendar, reminder or contact".
 func writeNoun(_ scope: HTTPScope) -> String {
     var kinds: [String] = []
     if scope.writes { kinds.append("calendar") }
     if scope.reminderWrites { kinds.append("reminder") }
     if scope.noteWrites { kinds.append("note") }
+    if scope.contactWrites { kinds.append("contact") }
     guard let last = kinds.popLast() else { return "calendar" }
     return kinds.isEmpty ? last : kinds.joined(separator: ", ") + " or " + last
 }
@@ -103,7 +117,7 @@ private let maxHead = (maxHeaders + 1) * (maxHeadLine + 2)
 // Under 2026-07-28 these JSON-RPC errors also carry an HTTP status (Streamable HTTP, Request Metadata).
 private let modernErrorStatus = [-32022: 400, -32020: 400, -32601: 404]
 
-/// Serves the read tools, and the calendar, reminder and note writes when the scope file says so, on 127.0.0.1
+/// Serves the read tools, and the calendar, reminder, note and contact writes when the scope file says so, on 127.0.0.1
 /// until SIGTERM or SIGINT, then stops any tool call still running. Every tool call is limited to the scope pinned
 /// here, at start. `stateDir` holds the write record and the count of recent writes, one for every kind of
 /// write; with all off it is not touched.
@@ -171,7 +185,7 @@ func readyLine(port: Int, offering: [Tool], _ scope: HTTPScope) -> [String: Any]
      "lists": scope.lists.map { $0.count as Any } ?? "all",
      "contacts": scope.contacts ? "all" as Any : [String](),
      "writes": scope.writes, "sharedEvents": scope.sharedEvents, "reminderWrites": scope.reminderWrites,
-     "noteWrites": scope.noteWrites]
+     "noteWrites": scope.noteWrites, "contactWrites": scope.contactWrites]
 }
 
 /// The token, read once.
