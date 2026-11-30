@@ -43,7 +43,7 @@ private func readOnlyNote(_ offering: [Tool]) -> String {
         + "and cannot create, change or delete anything." + scopeNote(offering)
 }
 
-/// For a server with calendar, reminder or note writes on, or several.
+/// For a server with calendar, reminder, note or contact writes on, or several.
 private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     let notesWritable = offering.contains { httpNoteWriteToolNames.contains($0.name) }
     var note = " This endpoint offers \(offering.map(\.name).joined(separator: ", "))."

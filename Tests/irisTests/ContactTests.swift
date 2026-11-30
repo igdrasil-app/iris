@@ -72,14 +72,36 @@ final class ContactTests: XCTestCase {
         // An email ignoring case, a phone by its digits, an address by its street or all its parts.
         XCTAssertEqual(refusal(email: [" ann@EXAMPLE.com "]), "Ann already has the email ann@EXAMPLE.com; nothing was written")
         XCTAssertEqual(refusal(phone: ["+1 713 555 0100"]), "Ann already has the phone number +1 713 555 0100; nothing was written")
+        XCTAssertEqual(refusal(phone: ["713 555 0100"]), "Ann already has the phone number 713 555 0100; nothing was written")
         XCTAssertEqual(refusal(address: ["1 main st"])?.hasPrefix("Ann already has the address 1 main st"), true)
         XCTAssertNotNil(refusal(address: ["1 Main St, Springfield, US"]))
         // Given twice is refused too, as two of the same would be saved.
         XCTAssertEqual(refusal(email: ["b@c.d", "B@c.d"]), "the email B@c.d is given twice; nothing was written")
         XCTAssertNotNil(refusal(phone: ["555 0101", "5550101"]))
         // New values pass: other digits, a new address, and an email that only shares a part.
-        XCTAssertNil(refusal(email: ["ann@example.org", "nn@example.com"], phone: ["713 555 0100"], address: ["2 Main St"]))
+        XCTAssertNil(refusal(email: ["ann@example.org", "nn@example.com"], phone: ["713 555 0199"], address: ["2 Main St"]))
         XCTAssertNil(duplicateRefusal("x", email: ["a@b.c"], phone: ["1"], address: ["x"], existing: ExistingValues()))
+    }
+
+    /// Linked, whatever the ids: the contact as Contacts shows it has a value its one card does not.
+    func testLinkedByValues() {
+        let card = CardValues(emails: ["Ann@x.com"], phones: ["+1 555 0100"], addresses: ["1 Main St\n\n\n\n"])
+        XCTAssertFalse(showsMore(card, than: card))
+        XCTAssertFalse(showsMore(CardValues(emails: ["ann@X.com"]), than: card))
+        XCTAssertFalse(showsMore(CardValues(), than: CardValues()))
+        XCTAssertTrue(showsMore(CardValues(emails: ["Ann@x.com", "ann@work.com"]), than: card))
+        XCTAssertTrue(showsMore(CardValues(phones: ["+1 555 0101"]), than: card))
+        XCTAssertTrue(showsMore(CardValues(addresses: ["2 Main St\n\n\n\n"]), than: card))
+    }
+
+    func testSamePhone() {
+        XCTAssertTrue(samePhone("+1 (713) 555-0100", "713 555 0100"))
+        XCTAssertTrue(samePhone("713 555 0100", "+1 (713) 555-0100"))
+        XCTAssertTrue(samePhone("555-0100", "+1 713 555 0100"))  // 7 digits: the local number
+        XCTAssertFalse(samePhone("50100", "+1 713 555 0100"))     // fewer than 7: only equal digits match
+        XCTAssertTrue(samePhone("123", "1-2-3"))
+        XCTAssertFalse(samePhone("+1 713 555 0100", "+1 713 555 0101"))
+        XCTAssertFalse(samePhone("abc", "def"))
     }
 
     func testLinkedPersonFailsClosed() {
@@ -125,9 +147,10 @@ final class ContactTests: XCTestCase {
                 XCTAssertFalse(message.contains("try again"), message)
             }
         }
-        let summary = ContactSummary(id: "C1", name: "Ann", givenName: "Ann", familyName: nil, organization: nil, emails: [], phones: [])
-        let detail = ContactDetail(summary: summary, jobTitle: nil, nickname: nil, addresses: [], birthday: nil)
-        XCTAssertEqual(try contactReadBack("C1", added: true) { _ in detail }.summary.id, "C1")
+        // Printing it is inside too: a failure there gets the same words.
+        var printed: [String] = []
+        XCTAssertNoThrow(try contactReadBack("C1", added: true) { printed.append($0) })
+        XCTAssertEqual(printed, ["C1"])
     }
 
     func testBirthdayIn() throws {
@@ -149,7 +172,12 @@ final class ContactTests: XCTestCase {
     /// Blank, missing or digit-less values are usage errors (exit 64), before Contacts is asked anything.
     func testWriteUsage() throws {
         for arguments in [[], ["--given", " "], ["--family", ""], ["--organization", "\n"], ["--given", "A", "--email", " "],
-                          ["--given", "A", "--phone", "abc"], ["--given", "A", "--birthday", "1990-02-30"]] {
+                          ["--given", "A", "--phone", "abc"], ["--given", "A", "--birthday", "1990-02-30"],
+                          // One line each, and no value given twice.
+                          ["--given", "A\nB"], ["--given", "A", "--family", "B\r"], ["--organization", "Acme\u{2028}Inc"],
+                          ["--given", "A", "--address", "1 Main St\nSpringfield"],
+                          ["--given", "A", "--email", "a@b.c", "--email", "A@B.C"],
+                          ["--given", "A", "--phone", "+1 713 555 0100", "--phone", "713-555-0100"]] {
             XCTAssertThrowsError(try ContactAdd.parse(arguments), "\(arguments)") { error in
                 XCTAssertEqual(ContactAdd.exitCode(for: error).rawValue, 64, "\(arguments)")
             }

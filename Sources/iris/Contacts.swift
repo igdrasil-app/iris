@@ -152,7 +152,13 @@ struct ContactAdd: AsyncParsableCommand {
         if [given, family, organization].allSatisfy({ nonEmpty($0 ?? "") == nil }) {
             throw ValidationError("give at least one of --given, --family and --organization, not blank")
         }
+        for (option, value) in [("--given", given), ("--family", family), ("--organization", organization)] {
+            if value?.contains(where: \.isNewline) == true { throw ValidationError("\(option) must be one line") }
+        }
         try checkValues(email: email, phone: phone, address: address)
+        if let refusal = duplicateRefusal("the new contact", email: email, phone: phone, address: address, existing: ExistingValues()) {
+            throw ValidationError(refusal)
+        }
         if let birthday { _ = try birthdayComponents(birthday) }
     }
 
@@ -175,7 +181,7 @@ struct ContactAdd: AsyncParsableCommand {
         }
         // From here on the contact exists: no error may invite adding it again.
         let id = contact.identifier
-        try emit(try contactReadBack(id, added: true) { try ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys)) })
+        try contactReadBack(id, added: true) { try emit(ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys))) }
     }
 }
 
@@ -185,7 +191,7 @@ struct ContactAppend: AsyncParsableCommand {
         abstract: "Add emails, phone numbers or postal addresses to a contact. Prints it as `iris contacts show` does.",
         discussion: """
             At least one value. Refused, with nothing written: a value the contact already has, named in the error \
-            (an email compared ignoring case, a phone number by its digits, an address by its text, against the \
+            (an email compared ignoring case, a phone number by its digits, with or without its country code, an address by its text, against the \
             street or all of its parts joined with ", "), or one given twice; a person whose cards in several \
             accounts are linked as one, since a change goes to every card. Contacts itself refuses a contact that has \
             a note (error 134092), with nothing written: the error says so; add the values in Contacts on the Mac.
@@ -236,7 +242,9 @@ struct ContactAppend: AsyncParsableCommand {
             ?? nonEmpty(contact.organizationName) ?? "the contact \(id)"
         let containers = try store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).count
         let cards = try separateCards(store, id)
-        if isLinkedPerson(requested: id, unified: contact.identifier, containers: containers, cards: cards) {
+        let shown = CardValues(contact)
+        if isLinkedPerson(requested: id, unified: contact.identifier, containers: containers, cards: cards.count)
+            || cards.contains(where: { showsMore(shown, than: CardValues($0)) }) {
             throw IrisError("\(name) is one person across several accounts (linked cards); Iris does not change linked "
                 + "contacts, so nothing was written — change it in Contacts on the Mac")
         }
@@ -262,18 +270,47 @@ struct ContactAppend: AsyncParsableCommand {
         } catch {
             throw IrisError(saveFailure(error as NSError, name: name, id: id))
         }
-        try emit(try contactReadBack(id, added: false) { try ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys)) })
+        try contactReadBack(id, added: false) { try emit(ContactDetail(store.unifiedContact(withIdentifier: $0, keysToFetch: contactShowKeys))) }
     }
 }
 
-/// The cards Contacts keeps for this id, not unified: one for a contact in one account.
-private func separateCards(_ store: CNContactStore, _ id: String) throws -> Int {
-    let request = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
+/// The cards Contacts keeps for this id, not unified, with the values append compares: one for a contact in one account.
+private func separateCards(_ store: CNContactStore, _ id: String) throws -> [CNContact] {
+    let request = CNContactFetchRequest(keysToFetch: [CNContactEmailAddressesKey as CNKeyDescriptor,
+                                                      CNContactPhoneNumbersKey as CNKeyDescriptor,
+                                                      CNContactPostalAddressesKey as CNKeyDescriptor])
     request.predicate = CNContact.predicateForContacts(withIdentifiers: [id])
     request.unifyResults = false
-    var cards = 0
-    try store.enumerateContacts(with: request) { _, _ in cards += 1 }
+    var cards: [CNContact] = []
+    try store.enumerateContacts(with: request) { card, _ in cards.append(card) }
     return cards
+}
+
+/// A contact's emails, phone numbers and postal addresses (each as all its parts joined), as `showsMore` compares them.
+struct CardValues {
+    var emails: [String] = []
+    var phones: [String] = []
+    var addresses: [String] = []
+}
+
+extension CardValues {
+    init(_ contact: CNContact) {
+        self.init(emails: contact.emailAddresses.map { $0.value as String },
+                  phones: contact.phoneNumbers.map { $0.value.stringValue },
+                  addresses: contact.postalAddresses.map { item in
+                      let address = item.value
+                      return [address.street, address.city, address.state, address.postalCode, address.country]
+                          .joined(separator: "\n")
+                  })
+    }
+}
+
+/// Whether the contact as Contacts shows it has a value its one card does not: values from another card linked to it,
+/// whatever ids Contacts gives the person and its cards.
+func showsMore(_ shown: CardValues, than card: CardValues) -> Bool {
+    !Set(shown.emails.map { $0.lowercased() }).isSubset(of: card.emails.map { $0.lowercased() })
+        || !Set(shown.phones).isSubset(of: card.phones)
+        || !Set(shown.addresses).isSubset(of: card.addresses)
 }
 
 /// Whether a change through this id could reach more than one card: the id names one card of a linked person, the
@@ -292,21 +329,33 @@ struct ExistingValues {
 }
 
 /// The refusal for the first new value the contact already has, or that is given twice, naming it; nil when none.
-/// An email is compared ignoring case, a phone number by its digits, an address by its text ignoring case.
+/// An email is compared ignoring case, a phone number by `samePhone`, an address by its text ignoring case.
 func duplicateRefusal(_ name: String, email: [String], phone: [String], address: [String], existing: ExistingValues) -> String? {
     func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    func first(_ noun: String, _ values: [String], _ had: [String], _ key: (String) -> String) -> String? {
-        let had = Set(had.map(key).filter { !$0.isEmpty })
-        var given = Set<String>()
+    func first(_ noun: String, _ values: [String], _ had: [String], _ same: (String, String) -> Bool) -> String? {
+        var given: [String] = []
         for value in values {
-            if had.contains(key(value)) { return "\(name) already has the \(noun) \(trimmed(value)); nothing was written" }
-            if !given.insert(key(value)).inserted { return "the \(noun) \(trimmed(value)) is given twice; nothing was written" }
+            if had.contains(where: { same($0, value) }) { return "\(name) already has the \(noun) \(trimmed(value)); nothing was written" }
+            if given.contains(where: { same($0, value) }) { return "the \(noun) \(trimmed(value)) is given twice; nothing was written" }
+            given.append(value)
         }
         return nil
     }
-    return first("email", email, existing.emails) { trimmed($0).lowercased() }
-        ?? first("phone number", phone, existing.phones, phoneDigits)
-        ?? first("address", address, existing.addresses.flatMap { $0 }) { trimmed($0).lowercased() }
+    func sameText(_ a: String, _ b: String) -> Bool {
+        let key = trimmed(a).lowercased()
+        return !key.isEmpty && key == trimmed(b).lowercased()
+    }
+    return first("email", email, existing.emails, sameText)
+        ?? first("phone number", phone, existing.phones, samePhone)
+        ?? first("address", address, existing.addresses.flatMap { $0 }, sameText)
+}
+
+/// The same number by its digits, also when one is given with its country code and the other without: one ends with
+/// the other, of at least 7 digits.
+func samePhone(_ a: String, _ b: String) -> Bool {
+    let (x, y) = (phoneDigits(a), phoneDigits(b))
+    if x.isEmpty || y.isEmpty { return false }
+    return x == y || (min(x.count, y.count) >= 7 && (x.hasSuffix(y) || y.hasSuffix(x)))
 }
 
 private func trimmed(_ text: String) -> String {
@@ -335,11 +384,11 @@ func saveFailure(_ error: NSError, name: String?, id: String?) -> String {
         + "check with `iris contacts show \(id)` before adding the values again"
 }
 
-/// The contact as show prints it, once saved. Any failure here comes after the save: the error says it was saved and
-/// not to save it again, never to try again.
-func contactReadBack(_ id: String, added: Bool, read: (String) throws -> ContactDetail) throws -> ContactDetail {
+/// Reads the contact back and prints it as show does, once saved. Any failure here, the printing too, comes after the
+/// save: the error says it was saved and not to save it again, never to try again.
+func contactReadBack(_ id: String, added: Bool, print: (String) throws -> Void) throws {
     do {
-        return try read(id)
+        try print(id)
     } catch {
         let what = added ? "the contact \(id) was added" : "the values were added to the contact \(id)"
         throw IrisError("\(what) but could not be read back; do not add \(added ? "it" : "them") again: check with "
@@ -353,6 +402,7 @@ private func checkValues(email: [String], phone: [String], address: [String]) th
         if values.contains(where: { nonEmpty($0) == nil }) { throw ValidationError("\(option) must not be blank") }
     }
     if phone.contains(where: { phoneDigits($0).isEmpty }) { throw ValidationError("--phone needs at least one digit") }
+    if address.contains(where: { $0.contains(where: \.isNewline) }) { throw ValidationError("--address must be one line") }
 }
 
 /// The values as new entries without a label, after any the contact has.

@@ -402,7 +402,7 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
         // No "try again": a write may have been saved before the child was stopped, and repeating it would double it.
         return ToolCall(result: toolResult("\(name) did not finish within \(toolDeadline) seconds and was stopped; "
             + "whether it took effect is not known." + (isHTTPWrite(name) ? " " + checkBeforeRepeating(tool) : "")
-            + " If a permission dialog is open on this Mac, answer it; if Calendar, Notes or Reminders is not "
+            + " If a permission dialog is open on this Mac, answer it; if Calendar, Notes, Reminders or Contacts is not "
             + "responding, open it.",
             isError: true), started: true)
     }

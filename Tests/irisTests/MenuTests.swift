@@ -646,36 +646,31 @@ final class MenuTests: XCTestCase {
         }
     }
 
-    /// A Read Only held while the dialog is open stands only if no other Contacts tick came since.
-    func testTickCount() {
-        var ticks = TickCount()
-        let held = ticks.count
-        XCTAssertTrue(ticks.stands(held))
-        ticks.made()  // Off, chosen while the dialog was open
-        XCTAssertFalse(ticks.stands(held))
-        XCTAssertTrue(ticks.stands(ticks.count))
-    }
-
     /// Choices made while the Contacts dialog is open: the last one wins, in either order, and a tick made after the
     /// last held choice leaves nothing to make.
     func testLaterContactsChoiceWins() {
         for (first, second) in [(ShareLevel.readWrite, ShareLevel.readOnly), (.readOnly, .readWrite)] {
             var ticks = TickCount()
-            ticks.hold(.access(.contacts, first))
-            ticks.hold(.access(.contacts, second))  // chosen while the dialog for the first is open
+            XCTAssertTrue(ticks.ask(.access(.contacts, first)))
+            XCTAssertFalse(ticks.ask(.access(.contacts, second)))  // chosen while the dialog for the first is open
             XCTAssertEqual(ticks.due, .access(.contacts, second))
             XCTAssertTrue(ticks.heldStands)
             ticks.made()  // Off, made at once
             XCTAssertNil(ticks.due)
             XCTAssertFalse(ticks.heldStands)
-            ticks.release()
+            ticks.answered()
             XCTAssertNil(ticks.due)
         }
         // Asked without a tick (Allow Contacts Access…): nothing to make.
         var ticks = TickCount()
-        ticks.hold(nil)
+        XCTAssertTrue(ticks.ask(nil))
         XCTAssertNil(ticks.due)
         XCTAssertTrue(ticks.heldStands)
+        // Once answered, as the refusal alert goes up, a choice made then asks again and is held, never dropped.
+        ticks.answered()
+        XCTAssertFalse(ticks.asking)
+        XCTAssertTrue(ticks.ask(.access(.contacts, .readWrite)))
+        XCTAssertEqual(ticks.due, .access(.contacts, .readWrite))
     }
 
     /// The tick waits for the answer, and is made only when access was given.

@@ -59,7 +59,6 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     }
     private var timer: Timer?
     private var contactsTicks = TickCount()
-    private var askingContacts = false  // one Contacts permission dialog at a time
 
     override init() {
         super.init()
@@ -330,25 +329,22 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     /// is written, and the row says Needs Access.
     /// Every Contacts choice counts, one made while the dialog is open too: the last one held is applied, and none when
     /// a tick was made after it.
+    /// The ask ends before the refusal alert is shown, so a choice made while the alert is up starts a new one.
     private func allowContactsAccess(then tick: ScopeTick?) {
-        contactsTicks.hold(tick)
-        guard !askingContacts else { return }
-        askingContacts = true
+        guard contactsTicks.ask(tick) else { return }
         NSApp.activate()
         Task {
-            defer {
-                askingContacts = false
-                contactsTicks.release()
-            }
             let given = await afterAsking({ try await CNContactStore().requestAccess(for: .contacts) }) {
                 if let due = contactsTicks.due { change(due) }
             }
+            let held = contactsTicks.due != nil
+            let unchanged = contactsTicks.heldStands
+            contactsTicks.answered()
             readScopeFile()
             refresh()
             guard !given else { return }
             let shared = if case .file(let file) = scopeFile { file.contacts } else { false }
-            showProblem("Contacts access was not given",
-                        contactsRefusedText(held: contactsTicks.due != nil, unchanged: contactsTicks.heldStands, shared: shared))
+            showProblem("Contacts access was not given", contactsRefusedText(held: held, unchanged: unchanged, shared: shared))
         }
     }
 
@@ -458,31 +454,35 @@ func contactsRestrictedText(shared: Bool) -> String {
         + (shared ? " Choose Off in the Contacts menu to stop sharing them." : "")
 }
 
-/// How many ticks of one app were made, and the last choice held back behind a permission dialog, so it is made only
-/// when no other came after it: a later choice always wins.
+/// How many ticks of one app were made, whether its permission dialog is open, and the last choice held back behind
+/// it, so it is made only when no other came after it: a later choice always wins.
 struct TickCount {
     private(set) var count = 0
+    private(set) var asking = false  // one dialog at a time
     private var held: (tick: ScopeTick?, at: Int)?
 
     mutating func made() { count += 1 }
 
-    /// A choice that waits for the dialog: it counts as made, and replaces any held before it.
-    mutating func hold(_ tick: ScopeTick?) {
+    /// A choice that waits for the dialog: it counts as made, and replaces any held before it. Whether a dialog is to
+    /// be shown for it: none while one is open.
+    mutating func ask(_ tick: ScopeTick?) -> Bool {
         made()
         held = (tick, count)
+        defer { asking = true }
+        return !asking
     }
 
-    /// Once the dialog is answered, nothing is held.
-    mutating func release() { held = nil }
+    /// The dialog was answered: nothing is held, and the next choice asks again.
+    mutating func answered() {
+        held = nil
+        asking = false
+    }
 
     /// Whether the last held choice is still the last choice made.
     var heldStands: Bool { held?.at == count }
 
     /// The tick to make once access is given: the last held, unless a tick was made after it.
     var due: ScopeTick? { heldStands ? held?.tick : nil }
-
-    /// Whether a tick held when the count was `held` may still be made: no other tick came since.
-    func stands(_ held: Int) -> Bool { count == held }
 }
 
 /// Runs `apply` only when `request`, which asks for a permission, answers that it was given; a refusal, as false or
