@@ -126,9 +126,13 @@ extension AuthorizationServer {
             guard let key, let found = repeatedSubmit(key, uptime: uptime) else { return nil }
             switch found {
             case .unused(let location): return AuthorizeReply(answer: .redirect(location), marks: ["code-repeated"])
-            case .spent:
+            case .connected:
                 return AuthorizeReply(answer: .page(status: 200, html: messagePage("Already connected",
                     "Already connected. You can close this tab."), formTarget: nil), marks: ["code-repeated", "code-spent"])
+            case .unfinished:
+                return AuthorizeReply(answer: .page(status: 200, html: messagePage("Sign-in not finished",
+                    "This sign-in did not finish. Start it again from the assistant."), formTarget: nil),
+                                      marks: ["code-repeated", "code-unfinished"])
             }
         }
         if let answer = repeated() { return answer }
@@ -136,7 +140,7 @@ extension AuthorizationServer {
         let attempt: PairingAttempt
         do {
             attempt = try tryPairingCode(pairingFile, form["pairing_code"] ?? "", now: now, refused: isSpentWindow,
-                                         beforeLock: { beforePairingLock?() }) {
+                                         spend: spendWindow, beforeLock: { beforePairingLock?() }) {
                 guard let code = mintCode(client: request.client, redirectURI: request.redirectURI,
                                           challenge: request.challenge, resource: protectedResource(origin), uptime: uptime) else {
                     return false
@@ -160,10 +164,9 @@ extension AuthorizationServer {
                                                 formTarget: nil), marks: ["pairing-wrong"])
         case .notMinted:
             return errorPage(.busy, mark: "code-limit")
-        case .right(let window, let closed):
+        case .right(_, let closed):
             guard let location else { return errorPage(.busy, mark: "code-limit") }
-            // The file could not be removed: this server holds the window closed until a new one opens.
-            if !closed { spendWindow(window) }
+            // closed false: the file could not be removed, and the window is held closed (spent under the lock).
             return AuthorizeReply(answer: .redirect(location), marks: ["code-issued"] + (closed ? [] : ["pairing-failed"]))
         }
     }

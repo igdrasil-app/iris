@@ -113,9 +113,11 @@ enum PairingAttempt: Equatable {
 /// One code entered at /authorize. A wrong code is compared, in constant time, with the digest read without the lock,
 /// and changes nothing, so no number of them can close the window or hold its lock. Only the right code takes the
 /// lock: the window is read and compared again, `mint` runs, and the window closes only once a code exists.
-/// `refused`: windows, by digest, the caller holds closed. `beforeLock` is for tests.
+/// `refused`: windows, by digest, the caller holds closed; `spend` adds one, under the lock, when its file could not be
+/// removed after a mint. `beforeLock` is for tests.
 func tryPairingCode(_ path: String, _ typed: String, now: Date = Date(), refused: (String) -> Bool = { _ in false },
-                    beforeLock: () -> Void = {}, mint: () -> Bool = { true }) throws -> PairingAttempt {
+                    spend: (String) -> Void = { _ in }, beforeLock: () -> Void = {},
+                    mint: () -> Bool = { true }) throws -> PairingAttempt {
     func open(_ window: PairingWindow?) -> PairingWindow? {
         guard let window, window.isOpen(at: Int(now.timeIntervalSince1970)), !refused(window.sha256) else { return nil }
         return window
@@ -124,12 +126,18 @@ func tryPairingCode(_ path: String, _ typed: String, now: Date = Date(), refused
     guard let code = normalizedPairingCode(typed), sameDigest(tokenDigest(code), seen.sha256) else { return .wrong }
     beforeLock()
     return try withScopeLock(path) {
-        guard let window = open(try readPairingWindow(path)), sameDigest(tokenDigest(code), window.sha256) else {
-            return .closed
-        }
+        guard let window = open(try readPairingWindow(path)) else { return .closed }
+        // Reopened meanwhile, with another code.
+        guard sameDigest(tokenDigest(code), window.sha256) else { return .wrong }
         guard mint() else { return .notMinted }
-        // The code exists now: a window that cannot be removed is still answered as signed in.
-        return .right(window: window.sha256, closed: (try? removePairingFile(path)) != nil)
+        // The code exists now: a window that cannot be removed is still answered as signed in, but held closed, before
+        // the lock is let go, and overwritten as expired if it can be, so a restart or iris remote status sees it closed.
+        if (try? removePairingFile(path)) != nil { return .right(window: window.sha256, closed: true) }
+        spend(window.sha256)
+        var expired = window
+        expired.expiresAt = Int(now.timeIntervalSince1970)
+        try? writeStateStore(path, expired, noun: "pairing file", limit: pairingFileLimit)
+        return .right(window: window.sha256, closed: false)
     }
 }
 

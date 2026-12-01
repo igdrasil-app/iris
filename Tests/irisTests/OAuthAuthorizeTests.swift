@@ -391,7 +391,7 @@ final class OAuthAuthorizeTests: XCTestCase {
         for (name, value) in changes {
             let changed = submit.map { $0.0 == name ? ($0.0, value) : $0 }
             let reply = post(changed)
-            XCTAssertNil(location(reply), "\(name) changed: never the first's redirect")
+            XCTAssertNil(location(reply), "\(name) changed: never the first's redirect, nor any other")
             XCTAssertNotEqual(reply.status, 200, name)
         }
         XCTAssertNil(location(post(submit.filter { $0.0 != "state" })), "state left out")
@@ -492,10 +492,14 @@ final class OAuthAuthorizeTests: XCTestCase {
         defer { chmod(folder, 0o700) }
         var entry = LogEntry()
         let right = post(submit, log: &entry)
-        chmod(folder, 0o700)
         server.beforePairingLock = nil
         XCTAssertEqual(right.status, 302)
         XCTAssertEqual(entry.marks, ["oauth-authorize", "code-issued", "pairing-failed"])
+        // A second, different submit with the right code, the folder still read-only: nothing minted.
+        let second = post(parameters(client, state: "second") + [("pairing_code", code), ("decision", "approve")])
+        XCTAssertNil(location(second))
+        XCTAssertEqual(second.status, 403)
+        chmod(folder, 0o700)
         XCTAssertTrue(FileManager.default.fileExists(atPath: pairing), "the file is still there")
         XCTAssertEqual(get(parameters(client)).status, 403, "but the window is closed")
         XCTAssertNil(location(post(parameters(client, state: "other") + [("pairing_code", code), ("decision", "approve")])))
@@ -503,6 +507,30 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(send("POST", registerPath, headers: [("Content-Type", "application/json")], body: body).status, 403)
         _ = try openPairingWindow(pairing)
         XCTAssertEqual(get(parameters(client)).status, 200, "a new window opens")
+    }
+
+    /// The window reopened between the compare without the lock and the one under it: the old code is wrong.
+    func testReopenedMeanwhile() throws {
+        let old = try openPairingWindow(pairing).code
+        XCTAssertEqual(try tryPairingCode(pairing, old, beforeLock: { _ = try? openPairingWindow(self.pairing) }), .wrong)
+    }
+
+    /// The same submit after an exchange that failed (its code spent, no grant): a neutral page, never the code.
+    func testRepeatAfterFailedExchange() throws {
+        let code = try openPairingWindow(pairing).code
+        let client = try registerClient()
+        let submit = parameters(client) + [("pairing_code", code), ("decision", "approve")]
+        let issued = try XCTUnwrap(query(post(submit))["code"])
+        let failed = send("POST", tokenPath, headers: [("Content-Type", "application/x-www-form-urlencoded")],
+                          body: Data(encoded([("grant_type", "authorization_code"), ("code", issued), ("client_id", client),
+                                              ("code_verifier", verifier + "x")]).utf8))
+        XCTAssertEqual(failed.status, 400)
+        var entry = LogEntry()
+        let again = post(submit, log: &entry)
+        XCTAssertNil(location(again))
+        XCTAssertTrue(String(decoding: again.body!, as: UTF8.self).contains("This sign-in did not finish"))
+        XCTAssertFalse(text(again).contains(issued))
+        XCTAssertEqual(entry.marks, ["oauth-authorize", "code-repeated", "code-unfinished"])
     }
 
     /// When the client store is full, a new window makes room: clients registered before it, signing in nowhere, give

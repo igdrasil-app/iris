@@ -659,7 +659,7 @@ struct LogEntry {
     /// saved, and client-store-failed for the client store; and the authorization server's oauth-register,
     /// oauth-token, client-registered, register-limit, register-closed, grant-issued, grant-refreshed and grant-revoked;
     /// and the sign-in page's oauth-authorize, authorize-page, authorize-error, authorize-cancelled, pairing-wrong,
-    /// pairing-closed, pairing-failed, code-limit, code-issued and code-repeated; a request error's page adds its OAuth
+    /// pairing-closed, pairing-failed, code-limit, code-issued, code-repeated, code-spent and code-unfinished; a request error's page adds its OAuth
     /// error code.
     var marks: [String] = []
 }

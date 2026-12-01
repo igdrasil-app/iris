@@ -254,7 +254,8 @@ final class AuthorizationServer {
 
     enum Repeat: Equatable {
         case unused(String)    // the Location the first got; its code not yet exchanged
-        case spent             // its code was exchanged (or is gone): never sent again
+        case connected         // its code was exchanged for a grant
+        case unfinished        // its code was spent, or is gone, without a grant
     }
 
     /// What a sign-in submitted just now got, for the same submit again.
@@ -262,7 +263,9 @@ final class AuthorizationServer {
         lock.withLock {
             submitted = submitted.filter { $0.value.until > uptime }
             guard let entry = submitted[key] else { return nil }
-            guard let code = codes[entry.code], !code.spent, code.expires > uptime else { return .spent }
+            guard let code = codes[entry.code] else { return .unfinished }
+            if code.grant != nil { return .connected }
+            guard !code.spent, code.expires > uptime else { return .unfinished }
             return .unused(entry.location)
         }
     }
