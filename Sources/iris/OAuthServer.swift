@@ -15,6 +15,11 @@ let accessTokenLifetime = 3600
 /// From the last refresh: a client that has not refreshed for this long signs in again.
 let refreshTokenLifetime = 30 * 86400
 let codeLifetime: TimeInterval = 60
+/// A used code is remembered this long after it was minted, so a late second use still revokes what it issued.
+let spentCodeMemory: TimeInterval = 600
+/// Grants, and the clients they keep, are removed only once they have been over this long: a clock that jumps
+/// forward for a moment never deletes a sign-in.
+let pruneAfter = 86400
 /// A registration with no sign-in that can still be used is removed this long after it was made.
 let unusedClientLifetime = 3600
 /// Never evicted younger than this, so a flood of registrations cannot push out one that is signing in.
@@ -29,7 +34,7 @@ let maxRedirectURIs = 4
 let maxRedirectURILength = 512
 
 let clientStoreName = "http-oauth-clients"
-/// Room for `maxClients` with the longest redirect URIs and labels, so the count, not the size, is what fills it.
+/// Room for `maxClients` with the longest redirect URIs, so the count, not the size, is what fills it.
 private let clientStoreLimit = 262144
 
 let accessTokenPrefix = "iris_at_"
@@ -130,12 +135,11 @@ func isRedirectURI(_ uri: String) -> Bool {
     return uri.hasPrefix("http://") && parts.scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(host)
 }
 
-/// A client registered with `/register`. Its id is not a secret: it travels in the browser's address bar.
-/// `label` is the name it gave, sanitised: what it says about itself, never shown as anything more.
+/// A client registered with `/register`. Its id is not a secret: it travels in the browser's address bar. The name
+/// a client gives itself is never kept.
 struct OAuthClient: Codable, Equatable {
     var id: String
     var redirectURIs: [String]
-    var label: String?
     var registeredAt: Int
 }
 
@@ -187,12 +191,15 @@ struct AuthorizationCode {
     let redirectURI: String
     let challenge: String        // S256
     let resource: String
-    let expires: TimeInterval    // system uptime
+    let minted: TimeInterval     // system uptime
+    let expires: TimeInterval
     /// Set at the first exchange, whatever its outcome, and cleared only when a store failed before anything was
     /// issued; the grant it made, if it made one; and whether it came again while the first was still at work.
     var spent = false
     var grant: String?
     var replayed = false
+    /// An exchange of it is under way: its client is signing in, whatever the code's expiry.
+    var exchanging = false
 }
 
 final class AuthorizationServer {
@@ -217,19 +224,22 @@ final class AuthorizationServer {
                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
         guard challenge.utf8.count == 43, isBase64URL(Substring(challenge)) else { return nil }
         return lock.withLock {
-            // A spent code is kept until it would have expired, so a second use is known and its grant revoked.
-            codes = codes.filter { $0.value.expires > uptime }
+            // A code that issued a grant is kept `spentCodeMemory` after it was minted, so a second use revokes it.
+            codes = codes.filter {
+                $0.value.expires > uptime || $0.value.exchanging || ($0.value.grant != nil && $0.value.minted + spentCodeMemory > uptime)
+            }
             guard codes.count < maxCodes else { return nil }
             let code = codePrefix + randomText(bytes: 32)
             codes[tokenDigest(code)] = AuthorizationCode(client: client, redirectURI: redirectURI, challenge: challenge,
-                                                         resource: resource, expires: uptime + codeLifetime)
+                                                         resource: resource, minted: uptime,
+                                                         expires: uptime + codeLifetime)
             return code
         }
     }
 
-    /// Clients with a code that has not expired, spent or not: a sign-in under way.
+    /// Clients with a code that has not expired, or one being exchanged: a sign-in under way.
     private func clientsSigningIn(uptime: TimeInterval) -> Set<String> {
-        lock.withLock { Set(codes.values.filter { $0.expires > uptime }.map(\.client)) }
+        lock.withLock { Set(codes.values.filter { $0.expires > uptime || $0.exchanging }.map(\.client)) }
     }
 
     // MARK: Registration
@@ -251,20 +261,28 @@ final class AuthorizationServer {
             return oauthError("invalid_client_metadata", "only public clients are registered: token_endpoint_auth_method none")
         }
         if let types = request["grant_types"] {
-            guard let types = types as? [String], types.allSatisfy(["authorization_code", "refresh_token"].contains) else {
-                return oauthError("invalid_client_metadata", "grant_types may be authorization_code and refresh_token only")
+            guard let types = types as? [String], types.contains("authorization_code"),
+                  types.allSatisfy(["authorization_code", "refresh_token"].contains) else {
+                return oauthError("invalid_client_metadata", "grant_types must be authorization_code, and refresh_token if any other")
             }
         }
         if let types = request["response_types"] {
-            guard let types = types as? [String], types.allSatisfy({ $0 == "code" }) else {
-                return oauthError("invalid_client_metadata", "response_types may be code only")
+            guard let types = types as? [String], types == ["code"] else {
+                return oauthError("invalid_client_metadata", "response_types must be [\"code\"]")
             }
         }
+        // A slot is taken now and given back unless a client is added, so refusals never use up the minute.
         let allowed = lock.withLock {
             registrations = registrations.filter { $0 > uptime - 60 }
             guard registrations.count < registrationsPerMinute else { return false }
             registrations.append(uptime)
             return true
+        }
+        var added = false
+        defer {
+            if allowed && !added {
+                lock.withLock { if let slot = registrations.lastIndex(of: uptime) { registrations.remove(at: slot) } }
+            }
         }
         guard allowed else {
             var reply = oauthError("temporarily_unavailable", "too many registrations in the last minute; try again shortly",
@@ -273,8 +291,7 @@ final class AuthorizationServer {
             return reply
         }
         let seconds = Int(now.timeIntervalSince1970)
-        let client = OAuthClient(id: clientPrefix + randomText(bytes: 16), redirectURIs: uris,
-                                 label: activityLabel(request["client_name"]), registeredAt: seconds)
+        let client = OAuthClient(id: clientPrefix + randomText(bytes: 16), redirectURIs: uris, registeredAt: seconds)
         enum Outcome { case added, full, busy }
         var outcome = Outcome.added
         var tokenStoreFailed = false
@@ -285,7 +302,7 @@ final class AuthorizationServer {
                 // without its own lock, never holding both.
                 let granted: [OAuthGrant]
                 do { granted = try readTokenStore(tokenStore) } catch { tokenStoreFailed = true; throw error }
-                let live = Set(granted.filter { $0.isLive(at: seconds) }.map(\.client)).union(clientsSigningIn(uptime: uptime))
+                let live = Set(granted.filter { $0.isKept(at: seconds) }.map(\.client)).union(clientsSigningIn(uptime: uptime))
                 // A registration with no live grant lasts an hour from when it was made; when the store is full, the
                 // oldest of them goes first, but never one younger than `newClientGrace`.
                 clients.removeAll { !live.contains($0.id) && $0.registeredAt + unusedClientLifetime <= seconds }
@@ -304,7 +321,7 @@ final class AuthorizationServer {
             return storeFailure(tokenStoreFailed ? "token-store-failed" : "client-store-failed")
         }
         switch outcome {
-        case .added: break
+        case .added: added = true
         case .full:
             return oauthError("invalid_client_metadata", "this server keeps at most \(maxClients) clients, all signed in; "
                 + "its owner must remove a sign-in first")
@@ -313,12 +330,12 @@ final class AuthorizationServer {
             reply.marks = ["register-limit"]
             return reply
         }
-        var registered: [String: Any] = [
+        // RFC 7591 3.2.1 asks for all registered metadata back; client_name is not registered, so not returned.
+        let registered: [String: Any] = [
             "client_id": client.id, "client_id_issued_at": seconds, "redirect_uris": uris,
             "token_endpoint_auth_method": "none", "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
         ]
-        if let label = client.label { registered["client_name"] = label }
         return OAuthReply(status: 201, body: registered, marks: ["client-registered"])
     }
 
@@ -352,8 +369,10 @@ final class AuthorizationServer {
         let found: AuthorizationCode? = lock.withLock {
             guard let entry = codes[digest] else { return nil }
             codes[digest]?.spent = true
+            if !entry.spent { codes[digest]?.exchanging = true }
             return entry
         }
+        defer { if found?.spent == false { lock.withLock { codes[digest]?.exchanging = false } } }
         guard let found else { return oauthError("invalid_grant", "the code is not valid") }
         if found.spent {
             // A second use: RFC 6749 asks that the grant the first one made be revoked. While the first is still at
@@ -379,7 +398,9 @@ final class AuthorizationServer {
         let unreserved = verifier.utf8.allSatisfy {
             (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || "-._~".utf8.contains($0)
         }
-        guard sameBytes(client, found.client), redirectMatches(redirectURI, registered: found.redirectURI),
+        // The redirect URI of the authorization request, identical (RFC 6749 4.1.3); /authorize matches it against
+        // the registration, a loopback one on any port.
+        guard sameBytes(client, found.client), sameBytes(redirectURI, found.redirectURI),
               (43...128).contains(verifier.utf8.count), unreserved, sameSecret(codeChallenge(verifier), found.challenge) else {
             return oauthError("invalid_grant", "the code is not valid for this client, redirect URI and code verifier")
         }
@@ -406,7 +427,7 @@ final class AuthorizationServer {
         var full = false
         do {
             try updateTokenStore(tokenStore) { grants in
-                grants.removeAll { !$0.isLive(at: seconds) }
+                grants.removeAll { !$0.isKept(at: seconds) }
                 guard grants.count < maxGrants else { full = true; return }
                 grants.append(grant)
             }
@@ -483,7 +504,8 @@ final class AuthorizationServer {
                       grant.resource == protectedResource(origin), grant.scope == grantScope else { return }
                 let access = accessTokenPrefix + randomText(bytes: 32)
                 let refresh = refreshToken(grant: id)
-                if isCurrent { grants[index].previous = .init(sha256: current.sha256, rotatedAt: seconds) }
+                // Once only: the retry clears it, so the old token presented again after that ends the grant.
+                grants[index].previous = isCurrent ? .init(sha256: current.sha256, rotatedAt: seconds) : nil
                 grants[index].access = .init(sha256: tokenDigest(access), expiresAt: seconds + accessTokenLifetime)
                 grants[index].refresh = .init(sha256: tokenDigest(refresh), expiresAt: seconds + refreshTokenLifetime)
                 grants[index].issuedAt = seconds

@@ -22,7 +22,7 @@ final class OAuthServerTests: XCTestCase {
     /// The client the codes below are for, as /register would have saved it.
     private func seedClient() throws {
         try updateClientStore(server.clientStore) { clients in
-            clients = [OAuthClient(id: "iris_c_one", redirectURIs: [self.redirect], label: nil,
+            clients = [OAuthClient(id: "iris_c_one", redirectURIs: [self.redirect],
                                    registeredAt: Int(Date().timeIntervalSince1970))]
         }
     }
@@ -194,12 +194,12 @@ final class OAuthServerTests: XCTestCase {
         XCTAssertEqual(reply.body["token_endpoint_auth_method"] as? String, "none")
         XCTAssertEqual(reply.body["redirect_uris"] as? [String], [redirect, "http://127.0.0.1:33418/callback"])
         XCTAssertEqual(reply.body["grant_types"] as? [String], ["authorization_code", "refresh_token"])
-        XCTAssertEqual(reply.body["client_name"] as? String, "Claude script")
+        XCTAssertNil(reply.body["client_name"], "not registered, so not returned")
         XCTAssertNil(reply.body["client_secret"])
         XCTAssertNil(reply.body["logo_uri"], "ignored, not kept")
         let stored = try readClientStore(server.clientStore)
         XCTAssertEqual(stored.map(\.id), [id])
-        XCTAssertEqual(stored[0].label, "Claude script")
+        XCTAssertFalse(try String(contentsOfFile: server.clientStore, encoding: .utf8).contains("Claude"), "no name on disk")
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: server.clientStore)[.posixPermissions] as? Int, 0o600)
         XCTAssertFalse(try String(contentsOfFile: server.clientStore, encoding: .utf8).contains("logo"))
 
@@ -226,6 +226,8 @@ final class OAuthServerTests: XCTestCase {
         refused(["redirect_uris": [redirect], "token_endpoint_auth_method": 1], "invalid_client_metadata", "not text")
         refused(["redirect_uris": [redirect], "grant_types": ["client_credentials"]], "invalid_client_metadata", "grant")
         refused(["redirect_uris": [redirect], "response_types": ["token"]], "invalid_client_metadata", "implicit")
+        refused(["redirect_uris": [redirect], "response_types": []], "invalid_client_metadata", "no response type")
+        refused(["redirect_uris": [redirect], "grant_types": ["refresh_token"]], "invalid_client_metadata", "no code grant")
         refused(Data("[1]".utf8), "invalid_client_metadata", "not an object")
         refused(Data("{".utf8), "invalid_client_metadata", "not JSON")
         refused(Data([0x7B, 0xFF, 0x7D]), "invalid_client_metadata", "not UTF-8")
@@ -561,9 +563,15 @@ final class OAuthServerTests: XCTestCase {
         XCTAssertEqual(retry.status, 200, "the retry works")
         XCTAssertFalse(try accepted(lost.body["access_token"] as! String), "the lost pair ends")
         let r3 = retry.body["refresh_token"] as! String
-        XCTAssertEqual(refresh(r1, now: later(129)).status, 200, "still within 30 seconds of that rotation")
-        // The pair the retry issued, now replaced, presented again: replay, the grant ends.
-        XCTAssertEqual(refresh(r3, now: later(130)).marks, ["grant-revoked"])
+        // Once only: the old token again, even within the 30 seconds, ends the grant.
+        XCTAssertEqual(refresh(r1, now: later(115)).marks, ["grant-revoked"])
+        XCTAssertEqual(refresh(r3, now: later(116)).body["error"] as? String, "invalid_grant")
+
+        // The pair a retry ended, presented again: replay, the grant ends.
+        let c1 = exchange(code(), now: now).body["refresh_token"] as! String
+        let c2 = refresh(c1, now: later(100)).body["refresh_token"] as! String
+        XCTAssertEqual(refresh(c1, now: later(105)).status, 200)
+        XCTAssertEqual(refresh(c2, now: later(106)).marks, ["grant-revoked"])
 
         // After the window: revoked.
         let a1 = exchange(code(), now: now).body["refresh_token"] as! String
@@ -591,14 +599,17 @@ final class OAuthServerTests: XCTestCase {
         XCTAssertFalse(sameBytes("caf\u{E9}", "cafe\u{301}"))
         XCTAssertFalse(redirectMatches("https://a.example/caf\u{E9}", registered: "https://a.example/cafe\u{301}"))
 
-        try updateClientStore(server.clientStore) { $0 = [OAuthClient(id: "iris_c_caf\u{E9}", redirectURIs: [], label: nil, registeredAt: 0)] }
+        try updateClientStore(server.clientStore) { $0 = [OAuthClient(id: "iris_c_caf\u{E9}", redirectURIs: [], registeredAt: 0)] }
         let loopback = server.mintCode(client: "iris_c_caf\u{E9}", redirectURI: "http://127.0.0.1:3000/cb",
                                        challenge: codeChallenge(verifier), resource: protectedResource(origin), uptime: 1000)!
         XCTAssertEqual(exchange(loopback, client: "iris_c_cafe\u{301}", redirectURI: "http://127.0.0.1:3000/cb").status, 400)
         let other = server.mintCode(client: "iris_c_caf\u{E9}", redirectURI: "http://127.0.0.1:3000/cb",
                                     challenge: codeChallenge(verifier), resource: protectedResource(origin), uptime: 1000)!
-        XCTAssertEqual(exchange(other, client: "iris_c_caf\u{E9}", redirectURI: "http://127.0.0.1:4000/cb").status, 200,
-                       "any loopback port")
+        XCTAssertEqual(exchange(other, client: "iris_c_caf\u{E9}", redirectURI: "http://127.0.0.1:4000/cb").status, 400,
+                       "at the token step, the authorization request's URI exactly")
+        let exact = server.mintCode(client: "iris_c_caf\u{E9}", redirectURI: "http://127.0.0.1:3000/cb",
+                                    challenge: codeChallenge(verifier), resource: protectedResource(origin), uptime: 1000)!
+        XCTAssertEqual(exchange(exact, client: "iris_c_caf\u{E9}", redirectURI: "http://127.0.0.1:3000/cb").status, 200)
     }
 
     func testSmallerRules() throws {
@@ -629,5 +640,43 @@ final class OAuthServerTests: XCTestCase {
         guard case .reply(let notAllowed) = http.admit(head([], method: "GET", target: tokenPath), &entry) else { return XCTFail("405") }
         XCTAssertEqual(notAllowed.status, 405)
         XCTAssertNil(notAllowed.body)
+    }
+
+    /// A refused registration gives its slot back; a code that issued a grant is remembered 10 minutes from minting;
+    /// a grant, and the client it keeps, stays a day past its end.
+    func testSlotsMemoryAndPruning() throws {
+        let body = json(["redirect_uris": [redirect]])
+        try updateClientStore(server.clientStore) { _ in }
+        FileManager.default.createFile(atPath: server.clientStore, contents: Data(#"{"version":1,"clients":[]}"#.utf8),
+                                       attributes: [.posixPermissions: 0o644])
+        for _ in 0..<(registrationsPerMinute + 2) {
+            XCTAssertEqual(server.register(body, uptime: 7000).marks, ["client-store-failed"])
+        }
+        chmod(server.clientStore, 0o600)
+        XCTAssertEqual(server.register(body, uptime: 7001).status, 201, "failures used no slot")
+
+        try seedClient()
+        let first = code(uptime: 1000)
+        let issued = exchange(first, uptime: 1001)
+        XCTAssertEqual(issued.status, 200)
+        _ = code(uptime: 1500)
+        XCTAssertEqual(exchange(first, uptime: 1501).marks, ["grant-revoked"], "within 10 minutes")
+        let late = code(uptime: 2000)
+        XCTAssertEqual(exchange(late, uptime: 2001).status, 200)
+        _ = code(uptime: 2700)
+        XCTAssertEqual(exchange(late, uptime: 2701).marks, [], "forgotten after 10 minutes: refused, nothing revoked")
+
+        // A grant over for less than a day stays, and keeps its client; past a day, a new sign-in prunes it.
+        let start = Int(Date().timeIntervalSince1970)
+        let ended = OAuthGrant(client: "iris_c_one", resource: protectedResource(origin), scope: grantScope, issuedAt: start - 100,
+                               access: .init(sha256: tokenDigest("a"), expiresAt: start - 50), id: "ended")
+        XCTAssertTrue(ended.isKept(at: start + pruneAfter - 51))
+        XCTAssertFalse(ended.isKept(at: start + pruneAfter - 50))
+        try updateTokenStore(server.tokenStore) { $0 = [ended] }
+        XCTAssertEqual(exchange(code(uptime: 3000), uptime: 3001, now: Date()).status, 200)
+        XCTAssertTrue(try readTokenStore(server.tokenStore).contains { $0.id == "ended" }, "a clock a little ahead deletes nothing")
+        XCTAssertEqual(exchange(code(uptime: 3100), uptime: 3101,
+                                now: Date(timeIntervalSince1970: TimeInterval(start + pruneAfter))).status, 200)
+        XCTAssertFalse(try readTokenStore(server.tokenStore).contains { $0.id == "ended" })
     }
 }

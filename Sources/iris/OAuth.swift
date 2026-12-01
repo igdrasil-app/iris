@@ -85,6 +85,9 @@ struct OAuthGrant: Codable, Equatable {
 
     /// Whether it can still be used, its access token or its refresh token.
     func isLive(at seconds: Int) -> Bool { max(access.expiresAt, refresh?.expiresAt ?? 0) > seconds }
+
+    /// Whether it stays in the store: until a day after it could last be used.
+    func isKept(at seconds: Int) -> Bool { isLive(at: seconds - pruneAfter) }
 }
 
 private struct TokenStore: Codable {
