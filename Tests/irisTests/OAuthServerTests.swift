@@ -2,7 +2,7 @@ import XCTest
 @testable import iris
 
 /// The authorization server of --public-url: its metadata, registration, and the token endpoint. Codes are minted
-/// here with `mintCode`, as /authorize will once the owner approves a sign-in.
+/// here with `mintCode`, as /authorize does once the owner's pairing code was entered (OAuthAuthorizeTests).
 final class OAuthServerTests: XCTestCase {
     let token = String(repeating: "t", count: 43)
     let origin = "https://mac.example.ts.net"
@@ -17,7 +17,14 @@ final class OAuthServerTests: XCTestCase {
         return uptime
     }
 
-    private func register(_ body: Data, now: Date = Date()) -> OAuthReply { server.register(body, now: now, uptime: tick()) }
+    /// With a pairing window open at `now`, as registration needs.
+    private func register(_ body: Data, now: Date = Date()) -> OAuthReply {
+        // A window is opened only when none is open at `now`: opening one starts the minute's count again.
+        if (try? readPairingWindow(server.pairingFile))??.isOpen(at: Int(now.timeIntervalSince1970)) != true {
+            _ = try! openPairingWindow(server.pairingFile, now: now)
+        }
+        return server.register(body, now: now, uptime: tick())
+    }
 
     /// The client the codes below are for, as /register would have saved it.
     private func seedClient() throws {
@@ -32,6 +39,7 @@ final class OAuthServerTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         server = AuthorizationServer(origin: origin, tokenStore: folder + "/" + tokenStoreName)
+        _ = try openPairingWindow(server.pairingFile)
     }
 
     override func tearDownWithError() throws {
@@ -53,7 +61,7 @@ final class OAuthServerTests: XCTestCase {
 
     private let verifier = String(repeating: "v", count: 20) + "-._~" + String(repeating: "w", count: 30)
 
-    /// A code as /authorize will mint it, for `client`, the redirect URI and `verifier`.
+    /// A code as /authorize mints it, for `client`, the redirect URI and `verifier`.
     private func code(client: String = "iris_c_one", uptime: TimeInterval = 1000) -> String {
         server.mintCode(client: client, redirectURI: redirect, challenge: codeChallenge(verifier),
                         resource: protectedResource(origin), uptime: uptime)!
@@ -85,6 +93,7 @@ final class OAuthServerTests: XCTestCase {
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none"],
+            "authorization_response_iss_parameter_supported": true,
         ] as NSDictionary)
         XCTAssertNil(authorizationMetadata(origin)["scopes_supported"], "as the resource metadata: no scopes listed")
         XCTAssertNil(resourceMetadata(origin)["scopes_supported"])

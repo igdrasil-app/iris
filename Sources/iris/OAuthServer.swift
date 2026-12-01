@@ -3,7 +3,8 @@ import Foundation
 
 // `iris mcp --http --public-url` as its own OAuth authorization server: the RFC 8414 metadata, client registration
 // (RFC 7591), and the token endpoint, for public clients with PKCE. Authorization codes are made only by
-// `mintCode`, which /authorize will call once the owner approves a sign-in; nothing else makes one.
+// `mintCode`, which /authorize (OAuthAuthorize.swift) calls once the owner's pairing code was entered; nothing else
+// makes one.
 
 /// RFC 8414 for an issuer with no path: the origin itself, which is also where clients of MCP 2025-03-26 look.
 let authorizationMetadataPath = "/.well-known/oauth-authorization-server"
@@ -15,6 +16,8 @@ let accessTokenLifetime = 3600
 /// From the last refresh: a client that has not refreshed for this long signs in again.
 let refreshTokenLifetime = 30 * 86400
 let codeLifetime: TimeInterval = 60
+/// A sign-in's form sent again this soon (a double click, a reload) gets the same redirect, and the same code.
+let repeatSubmitMemory: TimeInterval = 30
 /// A used code is remembered this long after it was minted, so a late second use still revokes what it issued.
 let spentCodeMemory: TimeInterval = 600
 /// Grants, and the clients they keep, are removed only once they have been over this long: a clock that jumps
@@ -50,7 +53,8 @@ func authorizationMetadata(_ origin: String) -> [String: Any] {
      "response_types_supported": ["code"],
      "grant_types_supported": ["authorization_code", "refresh_token"],
      "code_challenge_methods_supported": ["S256"],
-     "token_endpoint_auth_methods_supported": ["none"]]
+     "token_endpoint_auth_methods_supported": ["none"],
+     "authorization_response_iss_parameter_supported": true]
 }
 
 /// `bytes` random bytes in base64url without padding: 16 give 22 characters, 32 give 43.
@@ -64,7 +68,7 @@ func base64URL(_ data: Data) -> String {
         .replacingOccurrences(of: "=", with: "")
 }
 
-private func isBase64URL(_ text: Substring) -> Bool {
+func isBase64URL(_ text: Substring) -> Bool {
     text.utf8.allSatisfy { (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2D || $0 == 0x5F }
 }
 
@@ -206,20 +210,31 @@ final class AuthorizationServer {
     let origin: String
     let tokenStore: String
     let clientStore: String
+    let pairingFile: String
     private let lock = NSLock()
     private var codes: [String: AuthorizationCode] = [:]     // by the code's digest
     private var registrations: [TimeInterval] = []            // uptimes of the last minute's registrations
+    private var registrationWindow: String?                   // the window they were made in, by its code's digest
+    /// A sign-in's answer, by the digest of what was submitted, with its code's digest, kept `repeatSubmitMemory`
+    /// seconds (system uptime).
+    private var submitted: [String: (location: String, code: String, until: TimeInterval)] = [:]
+    /// Windows, by their code's digest, that signed in an assistant but whose file could not be removed: never again.
+    private var spentWindows: Set<String> = []
+    /// For tests: runs once a right pairing code was compared, before the pairing file's lock is taken.
+    var beforePairingLock: (() -> Void)?
     /// For tests only: runs once an exchange has saved its grant, before it looks for a replay.
     var afterGrantSaved: (() -> Void)?
 
     init(origin: String, tokenStore: String) {
         self.origin = origin
         self.tokenStore = tokenStore
-        clientStore = (tokenStore as NSString).deletingLastPathComponent + "/" + clientStoreName
+        let folder = (tokenStore as NSString).deletingLastPathComponent
+        clientStore = folder + "/" + clientStoreName
+        pairingFile = folder + "/" + pairingFileName
     }
 
     /// A new code for an approved sign-in, or nil when `maxCodes` are waiting or the challenge is not an S256 one.
-    /// The caller has checked the client, its redirect URI and the resource. Only /authorize calls this.
+    /// The caller has checked the client, its redirect URI, the resource and the pairing code. Only /authorize calls this.
     func mintCode(client: String, redirectURI: String, challenge: String, resource: String,
                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
         guard challenge.utf8.count == 43, isBase64URL(Substring(challenge)) else { return nil }
@@ -237,6 +252,39 @@ final class AuthorizationServer {
         }
     }
 
+    enum Repeat: Equatable {
+        case unused(String)    // the Location the first got; its code not yet exchanged
+        case connected         // its code was exchanged for a grant
+        case unfinished        // its code was spent, or is gone, without a grant
+    }
+
+    /// What a sign-in submitted just now got, for the same submit again.
+    func repeatedSubmit(_ key: String, uptime: TimeInterval) -> Repeat? {
+        lock.withLock {
+            submitted = submitted.filter { $0.value.until > uptime }
+            guard let entry = submitted[key] else { return nil }
+            guard let code = codes[entry.code] else { return .unfinished }
+            if code.grant != nil { return .connected }
+            guard !code.spent, code.expires > uptime else { return .unfinished }
+            return .unused(entry.location)
+        }
+    }
+
+    func rememberSubmit(_ key: String, location: String, code: String, uptime: TimeInterval) {
+        lock.withLock { submitted[key] = (location, tokenDigest(code), uptime + repeatSubmitMemory) }
+    }
+
+    func isSpentWindow(_ digest: String) -> Bool { lock.withLock { spentWindows.contains(digest) } }
+
+    func spendWindow(_ digest: String) { _ = lock.withLock { spentWindows.insert(digest) } }
+
+    /// The window open now, as this server sees it: nil when none is, or the one open has signed in an assistant.
+    func openWindow(now: Date) throws -> PairingWindow? {
+        guard let window = try readPairingWindow(pairingFile), window.isOpen(at: Int(now.timeIntervalSince1970)),
+              !isSpentWindow(window.sha256) else { return nil }
+        return window
+    }
+
     /// Clients with a code that has not expired, or one being exchanged: a sign-in under way.
     private func clientsSigningIn(uptime: TimeInterval) -> Set<String> {
         lock.withLock { Set(codes.values.filter { $0.expires > uptime || $0.exchanging }.map(\.client)) }
@@ -244,9 +292,26 @@ final class AuthorizationServer {
 
     // MARK: Registration
 
-    /// RFC 7591, for public clients only. Of what a client says about itself, only its redirect URIs and a sanitised
-    /// name are kept; anything else it sends is ignored, as RFC 7591 asks.
+    /// RFC 7591, for public clients only. Of what a client says about itself, only its redirect URIs are kept; anything
+    /// else it sends is ignored, as RFC 7591 asks.
     func register(_ body: Data, now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> OAuthReply {
+        // Only while the owner's pairing window is open: before the body is parsed, a store written or a slot taken.
+        let window: PairingWindow
+        do {
+            guard let open = try openWindow(now: now) else {
+                var reply = oauthError("access_denied", "registration is open only while the owner has opened a pairing "
+                    + "window on the Mac (iris remote connect); open one there, then add the connector", status: 403)
+                reply.marks = ["register-closed"]
+                return reply
+            }
+            // A new window starts the minute's count again, so registrations made before it cannot crowd it.
+            lock.withLock {
+                if registrationWindow != open.sha256 { registrations = []; registrationWindow = open.sha256 }
+            }
+            window = open
+        } catch {
+            return storeFailure("pairing-failed")
+        }
         guard let text = String(data: body, encoding: .utf8),
               let request = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
             return oauthError("invalid_client_metadata", "the body must be one JSON object")
@@ -308,7 +373,10 @@ final class AuthorizationServer {
                 clients.removeAll { !live.contains($0.id) && $0.registeredAt + unusedClientLifetime <= seconds }
                 if clients.count >= maxClients {
                     let evictable = clients.indices.filter {
-                        !live.contains(clients[$0].id) && clients[$0].registeredAt + newClientGrace <= seconds
+                        // One registered before this window opened gives way at once: a new window is the remedy
+                        // for one crowded by registrations.
+                        !live.contains(clients[$0].id)
+                            && (clients[$0].registeredAt + newClientGrace <= seconds || clients[$0].registeredAt < window.openedAt)
                     }
                     if let oldest = evictable.min(by: { clients[$0].registeredAt < clients[$1].registeredAt }) {
                         clients.remove(at: oldest)
@@ -386,8 +454,8 @@ final class AuthorizationServer {
         guard found.expires > uptime, found.resource == protectedResource(origin) else {
             return oauthError("invalid_grant", "the code is not valid")
         }
-        guard let client = form["client_id"], let redirectURI = form["redirect_uri"], let verifier = form["code_verifier"] else {
-            return oauthError("invalid_request", "client_id, redirect_uri and code_verifier are required")
+        guard let client = form["client_id"], let verifier = form["code_verifier"] else {
+            return oauthError("invalid_request", "client_id and code_verifier are required")
         }
         // A client of MCP 2025-03-26 sends no resource: the code's own, this server's, stands (RFC 8707 2.1 lets a
         // default be used).
@@ -398,9 +466,9 @@ final class AuthorizationServer {
         let unreserved = verifier.utf8.allSatisfy {
             (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || "-._~".utf8.contains($0)
         }
-        // The redirect URI of the authorization request, identical (RFC 6749 4.1.3); /authorize matches it against
-        // the registration, a loopback one on any port.
-        guard sameBytes(client, found.client), sameBytes(redirectURI, found.redirectURI),
+        // OAuth 2.1 dropped redirect_uri from this request (10.2); a client of OAuth 2.0 that sends it must send the
+        // authorization request's, identical (RFC 6749 4.1.3).
+        guard sameBytes(client, found.client), form["redirect_uri"].map({ sameBytes($0, found.redirectURI) }) ?? true,
               (43...128).contains(verifier.utf8.count), unreserved, sameSecret(codeChallenge(verifier), found.challenge) else {
             return oauthError("invalid_grant", "the code is not valid for this client, redirect URI and code verifier")
         }
