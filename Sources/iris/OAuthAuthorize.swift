@@ -304,8 +304,7 @@ func messagePage(_ title: String, _ text: String) -> String {
 /// The sign-in page: where the sign-in returns to, from the redirect URI that matched the registration, never a
 /// name the client gave itself; the warning; and the form, which sends the request back with the code.
 func consentPage(_ request: AuthorizeRequest) -> String {
-    let parts = URLComponents(string: request.redirectURI)
-    let host = (parts?.percentEncodedHost ?? "") + (parts?.port.map { ":\($0)" } ?? "")
+    let host = signInHost(request.redirectURI) ?? ""
     let loopback = !request.redirectURI.hasPrefix("https://")
     let hidden = request.fields.map {
         "<input type=\"hidden\" name=\"\(htmlEscaped($0.0))\" value=\"\(htmlEscaped($0.1))\">"

@@ -86,11 +86,14 @@ func openPairingWindow(_ path: String, now: Date = Date()) throws -> (code: Stri
     return (code, expiresAt)
 }
 
-/// Closes the window; whether one was open.
+/// Closes the window; whether one was open. With `only`, a code's digest, only the window of that code: another,
+/// opened since, is left as it is.
 @discardableResult
-func closePairingWindow(_ path: String, now: Date = Date()) throws -> Bool {
+func closePairingWindow(_ path: String, only digest: String? = nil, now: Date = Date()) throws -> Bool {
     try withScopeLock(path) {
-        let open = (try? readPairingWindow(path))?.isOpen(at: Int(now.timeIntervalSince1970)) == true
+        let window = try? readPairingWindow(path)
+        if let digest, window.map({ !sameDigest($0.sha256, digest) }) ?? true { return false }
+        let open = window?.isOpen(at: Int(now.timeIntervalSince1970)) == true
         try removePairingFile(path)
         return open
     }

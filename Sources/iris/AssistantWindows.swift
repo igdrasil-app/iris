@@ -96,9 +96,11 @@ final class AddressWindow: NSObject {
         window = smallPanel("Public Address", content)
     }
 
-    func show(current: String?) {
+    /// `problem`: what is wrong with the address set now, shown under the field.
+    func show(current: String?, problem shown: String? = nil) {
         field.stringValue = current ?? ""
-        problem.isHidden = true
+        problem.stringValue = shown ?? ""
+        problem.isHidden = shown == nil
         present(window)
         window.makeFirstResponder(field)
     }
@@ -119,7 +121,8 @@ final class AddressWindow: NSObject {
 }
 
 /// Connect an Assistant…'s code: what to do, the code, and when it stops working. Closing it leaves the pairing window
-/// open; Stop closes both. The code is held here only while it is shown.
+/// open; Stop closes both, the pairing window only while it is still this code's. The code is held here only while
+/// it is shown.
 @MainActor
 final class ConnectWindow: NSObject, NSWindowDelegate {
     private let address = label("")
@@ -129,14 +132,17 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
     private var window: NSPanel!
     private var digest: String?
     private var timer: Timer?
-    private let stop: () -> Void
+    // The assistants signed in when the code was shown, and whether one has been added since.
+    private var known: Set<String>?
+    private var grew = false
+    private let stop: (String) -> Void
     private let ended: () -> Void
     // The pairing file, read off the main thread, to see when the code stops working; one check per code, so an answer
     // read before a new code was made is never taken for it.
     private var check: BackgroundCheck<Result<PairingWindow?, Error>>?
 
-    /// `stop` closes the pairing window; `ended` is told once the code no longer works.
-    init(stop: @escaping () -> Void, ended: @escaping () -> Void) {
+    /// `stop` closes the pairing window of the code with this digest; `ended` is told once the code no longer works.
+    init(stop: @escaping (String) -> Void, ended: @escaping () -> Void) {
         self.stop = stop
         self.ended = ended
         super.init()
@@ -158,16 +164,20 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
         window.delegate = self
     }
 
-    /// A new window's code, replacing any shown.
-    func show(code shown: String, closesAt: Int, origin: String) {
+    var isShown: Bool { window.isVisible }
+
+    /// A new window's code, replacing any shown. `known`: the keys of the assistants signed in now.
+    func show(code shown: String, closesAt: Int, origin: String, known: Set<String>) {
         address.stringValue = protectedResource(origin)
         code.stringValue = shownPairingCode(shown)
-        digest = tokenDigest(shown)
+        let expected = tokenDigest(shown)
+        digest = expected
+        self.known = known
+        grew = false
         let time = DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(closesAt)), dateStyle: .none,
                                                  timeStyle: .short)
         state.stringValue = "It works once, until \(time)."
         stopButton.title = "Stop"
-        let expected = tokenDigest(shown)
         check = BackgroundCheck(compute: { Result { try readPairingWindow(pairingPath(defaultStateDir)) } }) {
             [weak self] in self?.show(window: $0, for: expected)
         }
@@ -178,6 +188,13 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
         present(window)
     }
 
+    /// The assistants as just read: one not signed in when the code was shown is taken as signed in with it.
+    func assistantsRead(_ keys: Set<String>) {
+        guard let known, !keys.isSubset(of: known) else { return }
+        grew = true
+        if digest == nil { showEnded() }
+    }
+
     // Signed in, expired, closed or replaced: this code is done. A file that could not be read says nothing.
     private func show(window read: Result<PairingWindow?, Error>, for expected: String) {
         guard let digest, digest == expected, case .success(let open) = read else { return }
@@ -185,18 +202,28 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
         self.digest = nil
         timer?.invalidate()
         timer = nil
-        state.stringValue = "This code no longer works. An assistant that signed in with it is in the menu."
         stopButton.title = "Done"
+        showEnded()
         ended()
     }
 
-    @objc private func copied() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code.stringValue, forType: .string)
+    private func showEnded() {
+        state.stringValue = "This code no longer works." + (grew ? " An assistant that signed in with it is in the menu." : "")
     }
 
-    @objc private func stopped() {
-        if digest != nil { stop() }
+    // Marked for clipboard managers as concealed and transient, so none keeps it.
+    @objc private func copied() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(code.stringValue, forType: .string)
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
+        }
+    }
+
+    /// Stop: the pairing window, while it is still this code's, and this window.
+    @objc func stopped() {
+        if let digest { stop(digest) }
         window.close()
     }
 
@@ -205,6 +232,7 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
         timer = nil
         check = nil
         digest = nil
+        known = nil
         code.stringValue = ""
     }
 }

@@ -82,6 +82,8 @@ final class RemoteServer {
         didSet { if status != oldValue { changed(status) } }
     }
     private(set) var starts = 0
+    /// The public URL the last server started was given, nil for none: whether it signs in assistants.
+    private(set) var servedPublicURL: String?
     private var child: Child?
     private var leftover: (identity: ServerIdentity, deadline: DispatchTime)?
     private var next: DispatchWorkItem?
@@ -291,6 +293,7 @@ final class RemoteServer {
             return
         }
         starts += 1
+        servedPublicURL = publicURL
         let pid = process.processIdentifier
         child.identity = identify(pid)
         self.child = child

@@ -365,7 +365,11 @@ final class MenuTests: XCTestCase {
         items.show(assistants: .rows([row, AssistantRow(host: nil, connected: nil, sharesHost: false, key: "k2")]))
         XCTAssertEqual(assistants(), ["claude.ai >", "Unknown Assistant >", "Connect an Assistant…", "---"])
         let shownRow = menu.items.first { $0.title.hasPrefix("claude.ai") }!
-        XCTAssertFalse(shownRow.title.contains("k1"), "the key is never shown")
+        for item in [shownRow] + shownRow.submenu!.items {
+            XCTAssertFalse(item.title.contains("k1"), "the key is never shown")
+            XCTAssertFalse(item.attributedTitle?.string.contains("k1") ?? false)
+            XCTAssertFalse(item.toolTip?.contains("k1") ?? false)
+        }
         let disconnect = shownRow.submenu!.items[0]
         XCTAssertEqual(disconnect.title, "Disconnect…")
         _ = (disconnect.target as? NSObject)?.perform(disconnect.action, with: disconnect)

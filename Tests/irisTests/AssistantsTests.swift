@@ -42,6 +42,8 @@ final class AssistantsTests: XCTestCase {
             ("https://mac.example.ts.net:443", "Leave out :443."),
             ("https://mac.example.ts.net/mcp", "Leave out /mcp: assistants are given it with /mcp added."),
             ("https://mac.example.ts.net/path", "Enter only https:// and a host name, like https://your-mac.tailnet.ts.net, with no path."),
+            ("https://", "Add this Mac's host name after https://."),
+            ("https:///", "Add this Mac's host name after https://."),
             ("https://localhost", "Enter only https:// and a host name, like https://your-mac.tailnet.ts.net, with no path."),
         ] {
             XCTAssertThrowsError(try publicAddress(typed), typed) { XCTAssertEqual("\($0)", problem) }
@@ -56,31 +58,67 @@ final class AssistantsTests: XCTestCase {
     func testRows() {
         let seconds = Int(now.timeIntervalSince1970)
         let clients = [
-            client("c1", ["https://claude.ai/api/mcp/auth_callback", "https://other.example/cb"]),
-            client("c2", ["https://Claude.AI/cb"], registeredAt: 1_999_500_000),
+            client("c1", ["https://claude.ai/api/mcp/auth_callback", "https://other.example/cb"]),  // two hosts
+            client("c2", ["https://claude.ai/cb", "https://claude.ai/other"], registeredAt: 1_999_500_000),
             client("c3", ["http://127.0.0.1:33418/callback"]),
+            client("c4", ["https://claude%2Eai/cb"]),  // a spoof, kept before registration refused it
         ]
         let grants = [
-            grant("g1", client: "c1", connectedAt: seconds - 100),         // none kept: its client's first URI's
+            grant("g1", client: "c1", connectedAt: seconds - 100, host: "claude.ai"),
             grant("g8", client: "c1", connectedAt: seconds - 5, host: "other.example"),  // returned to its second
-            grant("g2", client: "c2"),                                     // none of its own: the registration's
+            grant("g9", client: "c1", connectedAt: seconds - 20),          // none kept, and two hosts: not known
+            grant("g2", client: "c2"),                                     // none kept, one host; the registration's date
             grant("g3", client: "c3", connectedAt: seconds - 50),
             grant("g4", client: "gone", connectedAt: seconds - 10),        // its registration removed
-            grant("g5", client: "c1", expiresIn: -1),                      // over: not shown
-            grant("g6", client: "c1", resource: "https://old.example.ts.net/mcp"),  // for an address set before
+            grant("g10", client: "c4", connectedAt: seconds - 30),
+            grant("g11", client: "c1", connectedAt: seconds - 40, host: "claude%2eai"),  // not plain: never shown
+            grant("g5", client: "c2", expiresIn: -1),                      // over: not shown
+            grant("g6", client: "c2", connectedAt: seconds - 60, resource: "https://old.example.ts.net/mcp"),
         ]
-        let rows = assistantRows(grants, clients, origin: origin, now: now)
-        XCTAssertEqual(rows.map(\.host), [nil, "127.0.0.1", "claude.ai", "claude.ai", "other.example"])
-        XCTAssertEqual(rows.map(\.key), ["g4", "g3", "g2", "g1", "g8"], "by host, then by when each connected")
-        XCTAssertEqual(rows.map(\.sharesHost), [false, false, true, true, false], "two on one host show the time")
-        XCTAssertEqual(rows[2].connected, Date(timeIntervalSince1970: 1_999_500_000))
-        XCTAssertEqual(rows[3].connected, Date(timeIntervalSince1970: TimeInterval(seconds - 100)))
+        let rows = assistantRows(grants, clients, now: now)
+        XCTAssertEqual(rows.map(\.host), [nil, nil, nil, nil, "127.0.0.1:33418", "claude.ai", "claude.ai", "claude.ai",
+                                          "other.example"])
+        XCTAssertEqual(rows.map(\.key), ["g11", "g10", "g9", "g4", "g3", "g2", "g1", "g6", "g8"],
+                       "by host, then by when each connected; one for an address set before too")
+        XCTAssertEqual(rows.map(\.sharesHost), [true, true, true, true, false, true, true, true, false])
+        XCTAssertEqual(rows[5].connected, Date(timeIntervalSince1970: 1_999_500_000))
+        XCTAssertEqual(rows[6].connected, Date(timeIntervalSince1970: TimeInterval(seconds - 100)))
         XCTAssertEqual(assistantWords(rows[0]).title, "Unknown Assistant")
         XCTAssertNil(assistantWords(AssistantRow(host: nil, connected: nil, sharesHost: false, key: "x")).detail)
         // A refresh token alone keeps a grant usable.
-        XCTAssertEqual(assistantRows([grant("g7", client: "c3", expiresIn: 86400)], clients, origin: origin,
+        XCTAssertEqual(assistantRows([grant("g7", client: "c3", expiresIn: 86400)], clients,
                                      now: now.addingTimeInterval(7200)).map(\.key), ["g7"])
-        XCTAssertEqual(assistantRows([], clients, origin: origin, now: now), [])
+        XCTAssertEqual(assistantRows([], clients, now: now), [])
+
+        // Disconnect names the one chosen: with its date and time when another has its host.
+        XCTAssertEqual(disconnectQuestion(rows[4]), "Disconnect 127.0.0.1:33418?")
+        let shared = disconnectQuestion(rows[6])
+        XCTAssertTrue(shared.hasPrefix("Disconnect claude.ai (connected ") && shared.hasSuffix(")?"), shared)
+        XCTAssertEqual(shared, "Disconnect claude.ai (connected \(assistantWords(rows[6]).detail!))?")
+        XCTAssertEqual(disconnectQuestion(AssistantRow(host: "a.b", connected: nil, sharesHost: true, key: "x")), "Disconnect a.b?")
+    }
+
+    func testOffered() {
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(), served: origin))
+        XCTAssertTrue(assistantsOffered(RemoteServerStatus(phase: .on(port: 8765), pid: 10), served: origin))
+        XCTAssertTrue(assistantsOffered(RemoteServerStatus(phase: .starting, pid: 10), served: origin))
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .on(port: 8765), pid: 10), served: nil), "no public URL")
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .failed("x"), pid: nil), served: origin))
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .outside([8765]), pid: nil), served: origin),
+                       "a server run outside Iris")
+    }
+
+    func testStopClosesOnlyItsOwnWindow() throws {
+        let path = pairingPath(folder)
+        let first = try openPairingWindow(path)
+        let second = try openPairingWindow(path)
+        XCTAssertFalse(try closePairingWindow(path, only: tokenDigest(first.code)), "replaced since: left open")
+        XCTAssertEqual(try readPairingWindow(path)?.sha256, tokenDigest(second.code))
+        XCTAssertTrue(try closePairingWindow(path, only: tokenDigest(second.code)))
+        XCTAssertNil(try readPairingWindow(path))
+        XCTAssertFalse(try closePairingWindow(path, only: tokenDigest(second.code)), "none open")
+        _ = try openPairingWindow(path)
+        XCTAssertTrue(try closePairingWindow(path), "the CLI's --close closes whatever is open")
     }
 
     func testReadAndDisconnect() throws {
@@ -91,6 +129,7 @@ final class AssistantsTests: XCTestCase {
         XCTAssertEqual(readAssistants(setting: origin, stateDir: folder, now: now), .rows([]), "no stores is none signed in")
 
         try updateClientStore(clients) { $0 = [self.client("c1", ["https://claude.ai/cb"])] }
+        // Listed for any address: one set before included.
         try updateTokenStore(tokens) { $0 = ["g1", "g2", "g3"].map { self.grant($0, client: "c1") } }
         guard case .rows(let rows) = readAssistants(setting: origin, stateDir: folder, now: now) else {
             return XCTFail("rows")
