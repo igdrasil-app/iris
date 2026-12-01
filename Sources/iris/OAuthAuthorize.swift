@@ -8,7 +8,7 @@ import Foundation
 let authorizePath = "/authorize"
 let maxStateLength = 512
 
-/// What /authorize answers: a page, never cached, or a redirect to the client's redirect URI.
+/// What /authorize answers: a page, never cached, or, only with a code, a redirect to the client's redirect URI.
 enum AuthorizeAnswer: Equatable {
     /// `formTarget`: the CSP source the page's form may lead to, the redirect URI's origin; nil for a page with no form.
     case page(status: Int, html: String, formTarget: String?)
@@ -37,12 +37,12 @@ private enum AuthorizeCheck {
 
 /// The fixed error pages. None shows anything the request held.
 enum AuthorizeProblem {
-    case malformed, unknownClient, badRedirect, noWindow, badState, unavailable, refused(Int)
+    case malformed, unknownClient, badRedirect, noWindow, badState, tooLong, unavailable, busy, request(String), refused(Int)
 
     var status: Int {
         switch self {
         case .noWindow: 403
-        case .unavailable: 503
+        case .unavailable, .busy: 503
         case .refused(let status): status
         default: 400
         }
@@ -64,8 +64,14 @@ enum AuthorizeProblem {
         case .badState:
             "The sign-in request carries a state value Iris does not accept (at most \(maxStateLength) printable ASCII "
                 + "characters). Start the sign-in again from the assistant."
+        case .tooLong:
+            "The sign-in request is too long for this page to send back. Start the sign-in again from the assistant."
         case .unavailable:
             "Iris could not read what it keeps for sign-ins. Try again shortly."
+        case .busy:
+            "Too many sign-ins are under way. The pairing window is still open: go back and try again shortly."
+        case .request(let text):
+            "The assistant's sign-in request is not one Iris takes: " + text + " Nothing was sent back to it."
         case .refused(405):
             "This page takes only GET and POST."
         case .refused(403):
@@ -78,32 +84,55 @@ enum AuthorizeProblem {
 
 extension AuthorizationServer {
     /// /authorize: `form` is the GET's query or the POST's body, parsed (nil when it could not be); `submitted` is
-    /// true for the POST of the page's form.
+    /// true for the POST of the page's form. Every answer is a page but one: the redirect with a code, after the right
+    /// pairing code (OAuth 2.1 7.12.2: no redirect before the owner is known).
     func authorize(_ form: [String: String]?, submitted: Bool, now: Date = Date(),
                    uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
                    afterAttemptSaved: () -> Void = {}) -> AuthorizeReply {
+        guard let form else { return errorPage(.malformed) }
+        let redirectURI: String
+        switch checkClient(form) {
+        case .failure(let failure): return failure.reply
+        case .success(let uri): redirectURI = uri
+        }
+        if submitted {
+            switch form["decision"] {
+            case "cancel":
+                return AuthorizeReply(answer: .page(status: 200, html: messagePage("Cancelled", "Cancelled. You can close this "
+                    + "tab; the assistant will not be connected."), formTarget: nil), marks: ["authorize-cancelled"])
+            case "approve": break
+            default: return errorPage(.malformed)
+            }
+        }
+        // A form sent twice (a double click, a reload) gets the answer the first got, while it is fresh.
+        let key = form["pairing_code"].flatMap(normalizedPairingCode).map { submitKey(form, redirectURI: redirectURI, code: $0) }
+        if submitted, let key, let location = repeatedSubmit(key, uptime: uptime) {
+            return AuthorizeReply(answer: .redirect(location), marks: ["code-repeated"])
+        }
         let request: AuthorizeRequest
-        switch check(form, now: now) {
+        switch check(form, redirectURI: redirectURI, now: now) {
         case .answered(let reply): return reply
         case .valid(let valid): request = valid
         }
-        guard submitted, let form else {
+        guard submitted else {
+            // The form must come back whole: a page whose form would send more than the POST takes is not shown.
+            guard formBody(request.fields).utf8.count <= maxOAuthBody else { return errorPage(.tooLong) }
             return AuthorizeReply(answer: .page(status: 200, html: consentPage(request),
                                                 formTarget: formTarget(request.redirectURI)),
                                   marks: ["authorize-page"])
         }
-        switch form["decision"] {
-        case "cancel":
-            return AuthorizeReply(answer: .redirect(errorLocation(request, "access_denied", "the owner cancelled the sign-in")),
-                                  marks: ["authorize-cancelled"])
-        case "approve":
-            break
-        default:
-            return errorPage(.malformed)
-        }
+        var location: String?
         let attempt: PairingAttempt
         do {
-            attempt = try tryPairingCode(pairingFile, form["pairing_code"] ?? "", now: now, afterSave: afterAttemptSaved)
+            attempt = try tryPairingCode(pairingFile, form["pairing_code"] ?? "", now: now, afterSave: afterAttemptSaved) {
+                guard let code = mintCode(client: request.client, redirectURI: request.redirectURI,
+                                          challenge: request.challenge, resource: protectedResource(origin), uptime: uptime) else {
+                    return false
+                }
+                location = redirectLocation(request.redirectURI, [("code", code)]
+                    + (request.state.map { [("state", $0)] } ?? []) + [("iss", origin)])
+                return true
+            }
         } catch {
             return errorPage(.unavailable, mark: "pairing-failed")
         }
@@ -112,41 +141,40 @@ extension AuthorizationServer {
             return errorPage(.noWindow, mark: "pairing-closed")
         case .wrong(let left):
             let text = left == 0
-                ? "That code is not the one shown on the Mac. That was the last try: the pairing window is now closed. Open "
-                    + "a new one on your Mac (iris remote connect) and start the sign-in again."
-                : "That code is not the one shown on the Mac. \(left) \(left == 1 ? "try is" : "tries are") left before the "
-                    + "pairing window closes. Go back, check the code on your Mac, and enter it again."
+                ? "That code is not the one shown on the Mac, and the pairing window is now closed. Open a new one on your "
+                    + "Mac (iris remote connect) and start the sign-in again."
+                : "That code is not the one shown on the Mac. Go back, check the code on your Mac, and enter it again."
             return AuthorizeReply(answer: .page(status: 400, html: messagePage("Wrong pairing code", text), formTarget: nil),
                                   marks: ["pairing-wrong"] + (left == 0 ? ["pairing-closed"] : []))
+        case .notMinted:
+            return errorPage(.busy, mark: "code-limit")
         case .right:
-            guard let code = mintCode(client: request.client, redirectURI: request.redirectURI, challenge: request.challenge,
-                                      resource: protectedResource(origin), uptime: uptime) else {
-                return AuthorizeReply(answer: .redirect(errorLocation(request, "temporarily_unavailable",
-                                                                      "too many sign-ins under way; try again shortly")),
-                                      marks: ["code-limit"])
-            }
-            return AuthorizeReply(answer: .redirect(redirectLocation(request.redirectURI, [("code", code)]
-                + (request.state.map { [("state", $0)] } ?? []) + [("iss", origin)])), marks: ["code-issued"])
+            guard let location else { return errorPage(.busy, mark: "code-limit") }
+            if let key { rememberSubmit(key, location: location, uptime: uptime) }
+            return AuthorizeReply(answer: .redirect(location), marks: ["code-issued"])
         }
     }
 
-    /// The request's client and redirect URI first: until both are known good, and a window is open, every problem is
-    /// a page, never a redirect (OAuth 2.1 4.1.2.1). After that, a problem goes back to the client as OAuth's error.
-    private func check(_ form: [String: String]?, now: Date) -> AuthorizeCheck {
-        guard let form else { return .answered(errorPage(.malformed)) }
-        guard let client = form["client_id"] else { return .answered(errorPage(.unknownClient)) }
+    /// The client and its redirect URI: until both are known good, a problem is a page that names no address.
+    private func checkClient(_ form: [String: String]) -> Result<String, AuthorizeFailure> {
+        guard let client = form["client_id"] else { return .failure(AuthorizeFailure(errorPage(.unknownClient))) }
         let registered: OAuthClient?
         do {
             registered = try readClientStore(clientStore).first { sameBytes($0.id, client) }
         } catch {
-            return .answered(errorPage(.unavailable, mark: "client-store-failed"))
+            return .failure(AuthorizeFailure(errorPage(.unavailable, mark: "client-store-failed")))
         }
-        guard let registered else { return .answered(errorPage(.unknownClient)) }
+        guard let registered else { return .failure(AuthorizeFailure(errorPage(.unknownClient))) }
         // Checked as a registration is, too: the loopback match takes any digits as the port.
         guard let redirectURI = form["redirect_uri"], isRedirectURI(redirectURI),
               registered.redirectURIs.contains(where: { redirectMatches(redirectURI, registered: $0) }) else {
-            return .answered(errorPage(.badRedirect))
+            return .failure(AuthorizeFailure(errorPage(.badRedirect)))
         }
+        return .success(redirectURI)
+    }
+
+    /// The window, then every other parameter. Each problem is a page, never a redirect.
+    private func check(_ form: [String: String], redirectURI: String, now: Date) -> AuthorizeCheck {
         do {
             guard try readPairingWindow(pairingFile)?.isOpen(at: Int(now.timeIntervalSince1970)) == true else {
                 return .answered(errorPage(.noWindow, mark: "pairing-closed"))
@@ -154,39 +182,48 @@ extension AuthorizationServer {
         } catch {
             return .answered(errorPage(.unavailable, mark: "pairing-failed"))
         }
-        // The state goes back as it came, so one that cannot is a page, not a redirect.
         let state = form["state"]
         if let state, !(state.utf8.count <= maxStateLength && state.utf8.allSatisfy({ (0x20...0x7E).contains($0) })) {
             return .answered(errorPage(.badState))
         }
-        func refused(_ error: String, _ description: String) -> AuthorizeCheck {
-            .answered(AuthorizeReply(answer: .redirect(redirectLocation(redirectURI, [("error", error), ("error_description", description)]
-                + (state.map { [("state", $0)] } ?? []) + [("iss", origin)])), marks: ["authorize-refused", error]))
-        }
-        guard let responseType = form["response_type"] else { return refused("invalid_request", "response_type is missing") }
-        guard responseType == "code" else { return refused("unsupported_response_type", "response_type must be code") }
-        guard let challenge = form["code_challenge"], form["code_challenge_method"] == "S256" else {
-            return refused("invalid_request", "PKCE is required: code_challenge with code_challenge_method S256")
-        }
-        guard challenge.utf8.count == 43, isBase64URL(Substring(challenge)) else {
-            return refused("invalid_request", "code_challenge must be an S256 challenge: 43 base64url characters")
+        func refused(_ error: String, _ text: String) -> AuthorizeCheck { .answered(errorPage(.request(text), mark: error)) }
+        guard form["response_type"] == "code" else { return refused("unsupported_response_type", "response_type must be code.") }
+        guard let challenge = form["code_challenge"], form["code_challenge_method"] == "S256",
+              challenge.utf8.count == 43, isBase64URL(Substring(challenge)) else {
+            return refused("invalid_request", "PKCE is required: an S256 code_challenge of 43 base64url characters.")
         }
         if let resource = form["resource"], !isResource(resource, of: origin) {
-            return refused("invalid_target", "resource must be this server's MCP endpoint")
+            return refused("invalid_target", "resource must be this server's MCP endpoint.")
         }
-        if let scope = form["scope"], !scope.split(separator: " ").allSatisfy({ $0 == grantScope }) {
-            return refused("invalid_scope", "the only scope is mcp")
-        }
-        let names = ["response_type", "client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state",
-                     "resource", "scope"]
-        return .valid(AuthorizeRequest(client: client, redirectURI: redirectURI, challenge: challenge, state: state,
-                                       fields: names.compactMap { name in form[name].map { (name, $0) } }))
+        // Absent, empty (as absent), or exactly mcp.
+        if let scope = form["scope"], scope != grantScope { return refused("invalid_scope", "The only scope is mcp.") }
+        return .valid(AuthorizeRequest(client: form["client_id"] ?? "", redirectURI: redirectURI, challenge: challenge,
+                                       state: state, fields: submittedNames.compactMap { name in form[name].map { (name, $0) } }))
     }
 
-    private func errorLocation(_ request: AuthorizeRequest, _ error: String, _ description: String) -> String {
-        redirectLocation(request.redirectURI, [("error", error), ("error_description", description)]
-            + (request.state.map { [("state", $0)] } ?? []) + [("iss", origin)])
+    /// What makes two submits the same: every parameter the code is bound to or sent with, and the code typed.
+    private func submitKey(_ form: [String: String], redirectURI: String, code: String) -> String {
+        let values = [form["client_id"], redirectURI, form["code_challenge"], form["state"], form["resource"], form["scope"]]
+        return tokenDigest((values.map { $0.map { "1" + $0 } ?? "0" } + [tokenDigest(code)]).joined(separator: "\u{1}"))
     }
+}
+
+/// The request's parameters the page's form sends back.
+private let submittedNames = ["response_type", "client_id", "redirect_uri", "code_challenge", "code_challenge_method", "state",
+                              "resource", "scope"]
+
+/// The longest pairing code the page's field takes.
+let pairingCodeFieldLength = 24
+
+/// The most the page's form can send: its fields, the longest code its field takes, and the decision.
+func formBody(_ fields: [(String, String)]) -> String {
+    (fields + [("pairing_code", String(repeating: "X", count: pairingCodeFieldLength)), ("decision", "approve")])
+        .map { "\($0.0)=\(percentEncoded($0.1))" }.joined(separator: "&")
+}
+
+struct AuthorizeFailure: Error {
+    let reply: AuthorizeReply
+    init(_ reply: AuthorizeReply) { self.reply = reply }
 }
 
 func errorPage(_ problem: AuthorizeProblem, mark: String? = nil) -> AuthorizeReply {
@@ -204,7 +241,7 @@ func redirectLocation(_ redirectURI: String, _ parameters: [(String, String)]) -
     return redirectURI + (existing.isEmpty || existing.hasSuffix("&") ? "" : "&") + query
 }
 
-private func percentEncoded(_ value: String) -> String {
+func percentEncoded(_ value: String) -> String {
     value.utf8.map { byte in
         (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte) || (0x30...0x39).contains(byte) || "-._~".utf8.contains(byte)
             ? String(UnicodeScalar(byte)) : String(format: "%%%02X", byte)
@@ -215,7 +252,9 @@ private func percentEncoded(_ value: String) -> String {
 /// is sent. A host CSP cannot spell (an IPv6 literal, [::1]) gives the scheme alone; nothing of the URI goes into the
 /// header unless it is only letters, digits, dots and dashes.
 func formTarget(_ redirectURI: String) -> String {
-    let scheme = redirectURI.hasPrefix("https://") ? "https" : "http"
+    // CSP3 host matching does not match IP literals but 127.0.0.1; every loopback redirect gets http: alone.
+    guard redirectURI.hasPrefix("https://") else { return "http:" }
+    let scheme = "https"
     guard let parts = URLComponents(string: redirectURI), let host = parts.percentEncodedHost, !host.isEmpty,
           host.utf8.allSatisfy({ (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0)
               || $0 == 0x2E || $0 == 0x2D }) else { return scheme + ":" }
@@ -278,8 +317,9 @@ func consentPage(_ request: AuthorizeRequest) -> String {
         + "this, choose Cancel.</p>"
         + "<form method=\"post\" action=\"\(authorizePath)\">\(hidden)"
         + "<p><label for=\"code\">Pairing code shown on your Mac</label><br>"
-        + "<input id=\"code\" name=\"pairing_code\" required maxlength=\"12\" autocomplete=\"off\" autocapitalize=\"characters\" "
-        + "spellcheck=\"false\" placeholder=\"XXXX-XXXX\"></p>"
+        + "<input id=\"code\" name=\"pairing_code\" required maxlength=\"\(pairingCodeFieldLength)\" autocomplete=\"off\" autocapitalize=\"characters\" "
+        + "spellcheck=\"false\" placeholder=\"XXXX-XXXX-XXXX\"></p>"
+        + "<p class=\"uri\">12 characters, as shown on the Mac; dashes, spaces and capitals do not matter.</p>"
         + "<button type=\"submit\" name=\"decision\" value=\"approve\">Connect</button>"
         + "<button type=\"submit\" name=\"decision\" value=\"cancel\" formnovalidate>Cancel</button></form>"
     return page("Connect an assistant to Iris", body)

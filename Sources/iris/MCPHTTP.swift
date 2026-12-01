@@ -420,9 +420,12 @@ final class HTTPServer {
             let path = head.target.prefix(while: { $0 != "?" })
             // The sign-in page's refusals are pages too, with its headers.
             if path == authorizePath {
-                var reply = pageReply(errorPage(.refused(status)))
+                let page = errorPage(.refused(status))
+                var reply = pageReply(page)
                 reply.allow = "GET, POST"
-                entry.marks.append("oauth-authorize")
+                // A HEAD's answer has no body.
+                if head.method == "HEAD" { reply.body = nil }
+                entry.marks += ["oauth-authorize"] + page.marks
                 return .reply(reply)
             }
             // The authorization server's endpoints refuse a request's form in OAuth's words, in fixed text.
@@ -655,8 +658,9 @@ struct LogEntry {
     /// refunded, refund-failed, record-failed; token-store-failed, when the OAuth token store could not be read or
     /// saved, and client-store-failed for the client store; and the authorization server's oauth-register,
     /// oauth-token, client-registered, register-limit, register-closed, grant-issued, grant-refreshed and grant-revoked;
-    /// and the sign-in page's oauth-authorize, authorize-page, authorize-error, authorize-refused (an error sent back to
-    /// the client, followed by its OAuth error code), authorize-cancelled, pairing-wrong, pairing-closed, pairing-failed, code-limit and code-issued.
+    /// and the sign-in page's oauth-authorize, authorize-page, authorize-error, authorize-cancelled, pairing-wrong,
+    /// pairing-closed, pairing-failed, code-limit, code-issued and code-repeated; a request error's page adds its OAuth
+    /// error code.
     var marks: [String] = []
 }
 

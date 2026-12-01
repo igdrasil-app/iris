@@ -16,6 +16,8 @@ let accessTokenLifetime = 3600
 /// From the last refresh: a client that has not refreshed for this long signs in again.
 let refreshTokenLifetime = 30 * 86400
 let codeLifetime: TimeInterval = 60
+/// A sign-in's form sent again this soon (a double click, a reload) gets the same redirect, and the same code.
+let repeatSubmitMemory: TimeInterval = 30
 /// A used code is remembered this long after it was minted, so a late second use still revokes what it issued.
 let spentCodeMemory: TimeInterval = 600
 /// Grants, and the clients they keep, are removed only once they have been over this long: a clock that jumps
@@ -212,6 +214,9 @@ final class AuthorizationServer {
     private let lock = NSLock()
     private var codes: [String: AuthorizationCode] = [:]     // by the code's digest
     private var registrations: [TimeInterval] = []            // uptimes of the last minute's registrations
+    private var registrationWindow: String?                   // the window they were made in, by its code's digest
+    /// A sign-in's answer, by the digest of what was submitted, kept `repeatSubmitMemory` seconds (system uptime).
+    private var submitted: [String: (location: String, until: TimeInterval)] = [:]
     /// For tests only: runs once an exchange has saved its grant, before it looks for a replay.
     var afterGrantSaved: (() -> Void)?
 
@@ -242,6 +247,18 @@ final class AuthorizationServer {
         }
     }
 
+    /// The answer a sign-in submitted just now got, for the same submit again.
+    func repeatedSubmit(_ key: String, uptime: TimeInterval) -> String? {
+        lock.withLock {
+            submitted = submitted.filter { $0.value.until > uptime }
+            return submitted[key]?.location
+        }
+    }
+
+    func rememberSubmit(_ key: String, location: String, uptime: TimeInterval) {
+        lock.withLock { submitted[key] = (location, uptime + repeatSubmitMemory) }
+    }
+
     /// Clients with a code that has not expired, or one being exchanged: a sign-in under way.
     private func clientsSigningIn(uptime: TimeInterval) -> Set<String> {
         lock.withLock { Set(codes.values.filter { $0.expires > uptime || $0.exchanging }.map(\.client)) }
@@ -249,16 +266,20 @@ final class AuthorizationServer {
 
     // MARK: Registration
 
-    /// RFC 7591, for public clients only. Of what a client says about itself, only its redirect URIs and a sanitised
-    /// name are kept; anything else it sends is ignored, as RFC 7591 asks.
+    /// RFC 7591, for public clients only. Of what a client says about itself, only its redirect URIs are kept; anything
+    /// else it sends is ignored, as RFC 7591 asks.
     func register(_ body: Data, now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> OAuthReply {
-        // Only while the owner's pairing window is open: before the body is read, a store written or a slot taken.
+        // Only while the owner's pairing window is open: before the body is parsed, a store written or a slot taken.
         do {
-            guard try readPairingWindow(pairingFile)?.isOpen(at: Int(now.timeIntervalSince1970)) == true else {
+            guard let window = try readPairingWindow(pairingFile), window.isOpen(at: Int(now.timeIntervalSince1970)) else {
                 var reply = oauthError("access_denied", "registration is open only while the owner has opened a pairing "
                     + "window on the Mac (iris remote connect); open one there, then add the connector", status: 403)
                 reply.marks = ["register-closed"]
                 return reply
+            }
+            // A new window starts the minute's count again, so registrations made before it cannot crowd it.
+            lock.withLock {
+                if registrationWindow != window.sha256 { registrations = []; registrationWindow = window.sha256 }
             }
         } catch {
             return storeFailure("pairing-failed")
@@ -402,8 +423,8 @@ final class AuthorizationServer {
         guard found.expires > uptime, found.resource == protectedResource(origin) else {
             return oauthError("invalid_grant", "the code is not valid")
         }
-        guard let client = form["client_id"], let redirectURI = form["redirect_uri"], let verifier = form["code_verifier"] else {
-            return oauthError("invalid_request", "client_id, redirect_uri and code_verifier are required")
+        guard let client = form["client_id"], let verifier = form["code_verifier"] else {
+            return oauthError("invalid_request", "client_id and code_verifier are required")
         }
         // A client of MCP 2025-03-26 sends no resource: the code's own, this server's, stands (RFC 8707 2.1 lets a
         // default be used).
@@ -414,9 +435,9 @@ final class AuthorizationServer {
         let unreserved = verifier.utf8.allSatisfy {
             (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || "-._~".utf8.contains($0)
         }
-        // The redirect URI of the authorization request, identical (RFC 6749 4.1.3); /authorize matches it against
-        // the registration, a loopback one on any port.
-        guard sameBytes(client, found.client), sameBytes(redirectURI, found.redirectURI),
+        // OAuth 2.1 dropped redirect_uri from this request (10.2); a client of OAuth 2.0 that sends it must send the
+        // authorization request's, identical (RFC 6749 4.1.3).
+        guard sameBytes(client, found.client), form["redirect_uri"].map({ sameBytes($0, found.redirectURI) }) ?? true,
               (43...128).contains(verifier.utf8.count), unreserved, sameSecret(codeChallenge(verifier), found.challenge) else {
             return oauthError("invalid_grant", "the code is not valid for this client, redirect URI and code verifier")
         }
