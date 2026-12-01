@@ -82,7 +82,8 @@ final class RemoteServer {
         didSet { if status != oldValue { changed(status) } }
     }
     private(set) var starts = 0
-    /// The public URL the last server started was given, nil for none: whether it signs in assistants.
+    /// The public URL the server running or starting was given, nil for none or once it is being stopped: whether it
+    /// signs in assistants.
     private(set) var servedPublicURL: String?
     private var child: Child?
     private var leftover: (identity: ServerIdentity, deadline: DispatchTime)?
@@ -382,6 +383,7 @@ final class RemoteServer {
     }
 
     private func stop(_ child: Child) {
+        servedPublicURL = nil
         child.stopping = true
         child.process.terminate()
         DispatchQueue.main.asyncAfter(deadline: .now() + timing.stopGrace) { [weak self] in

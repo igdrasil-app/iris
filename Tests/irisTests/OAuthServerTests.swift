@@ -225,10 +225,11 @@ final class OAuthServerTests: XCTestCase {
                          ["https://a.b/c b"], ["https://a.b/\u{7}"], ["https://a.b/é"], ["https://" + String(repeating: "a", count: 510)],
                          Array(repeating: redirect, count: 5), ["javascript:alert(1)"], ["https:///cb"], ["HTTPS://a.b/cb"],
                          ["http://localhost.evil.com/cb"], ["http://127.0.0.1:0/cb"], [redirect, 7], "https://a.b/cb",
-                         // A host shown as one and being another: escapes, capitals, a bracket that is not [::1].
+                         // Hosts that are not plain: escapes, which show one host and are another (a dot, a line
+                         // break, a right-to-left mark, a slash), capitals, a bracket other than [::1], an underscore.
                          ["https://claude%2Eai/cb"], ["https://claude.ai%0a/cb"], ["https://claude.ai%E2%80%AE/cb"],
                          ["https://Claude.ai/cb"], ["https://xn--cld-ula.ai%2F/cb"], ["http://[::2]/cb"],
-                         ["https://[::1]/cb", "https://a_b.c/cb"]] {
+                         ["https://a_b.c/cb"]] {
             refused(["redirect_uris": bad], "invalid_redirect_uri", "\(bad)")
         }
         refused(["client_name": "x"], "invalid_redirect_uri", "none given")

@@ -132,14 +132,17 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
     private var window: NSPanel!
     private var digest: String?
     private var timer: Timer?
-    // The assistants signed in when the code was shown, and whether one has been added since.
+    // The sign-ins in the token store as the pairing window opened, nil when it could not be read; whether one has been
+    // added since; and how long after the code ended the store is still read for one.
     private var known: Set<String>?
     private var grew = false
+    private var watchUntil: Date?
     private let stop: (String) -> Void
     private let ended: () -> Void
     // The pairing file, read off the main thread, to see when the code stops working; one check per code, so an answer
     // read before a new code was made is never taken for it.
     private var check: BackgroundCheck<Result<PairingWindow?, Error>>?
+    private var signIns: BackgroundCheck<Set<String>?>?
 
     /// `stop` closes the pairing window of the code with this digest; `ended` is told once the code no longer works.
     init(stop: @escaping (String) -> Void, ended: @escaping () -> Void) {
@@ -166,14 +169,15 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
 
     var isShown: Bool { window.isVisible }
 
-    /// A new window's code, replacing any shown. `known`: the keys of the assistants signed in now.
-    func show(code shown: String, closesAt: Int, origin: String, known: Set<String>) {
+    /// A new window's code, replacing any shown. `known`: the keys of the sign-ins as the window opened.
+    func show(code shown: String, closesAt: Int, origin: String, known: Set<String>?) {
         address.stringValue = protectedResource(origin)
         code.stringValue = shownPairingCode(shown)
         let expected = tokenDigest(shown)
         digest = expected
         self.known = known
         grew = false
+        watchUntil = nil
         let time = DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(closesAt)), dateStyle: .none,
                                                  timeStyle: .short)
         state.stringValue = "It works once, until \(time)."
@@ -181,58 +185,79 @@ final class ConnectWindow: NSObject, NSWindowDelegate {
         check = BackgroundCheck(compute: { Result { try readPairingWindow(pairingPath(defaultStateDir)) } }) {
             [weak self] in self?.show(window: $0, for: expected)
         }
+        let tokens = (defaultStateDir as NSString).expandingTildeInPath + "/" + tokenStoreName
+        signIns = BackgroundCheck(compute: { (try? readTokenStore(tokens)).map { Set($0.map(\.key)) } }) {
+            [weak self] in self?.show(signIns: $0, for: expected)
+        }
         timer?.invalidate()
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.check?.start() } }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         present(window)
     }
 
-    /// The assistants as just read: one not signed in when the code was shown is taken as signed in with it.
-    func assistantsRead(_ keys: Set<String>) {
-        guard let known, !keys.isSubset(of: known) else { return }
-        grew = true
-        if digest == nil { showEnded() }
+    /// Every 2 seconds: while the code works, whether it still does; once it has ended, the sign-ins, for a minute at
+    /// most, until one was added. Never when the sign-ins could not be read as the window opened.
+    private func tick() {
+        guard let watchUntil else { return check?.start() ?? () }
+        guard known != nil, !grew, Date() < watchUntil else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        signIns?.start()
     }
 
     // Signed in, expired, closed or replaced: this code is done. A file that could not be read says nothing.
     private func show(window read: Result<PairingWindow?, Error>, for expected: String) {
-        guard let digest, digest == expected, case .success(let open) = read else { return }
+        guard let digest, digest == expected, watchUntil == nil, case .success(let open) = read else { return }
         if let open, open.sha256 == digest, open.isOpen(at: Int(Date().timeIntervalSince1970)) { return }
-        self.digest = nil
-        timer?.invalidate()
-        timer = nil
+        watchUntil = Date().addingTimeInterval(60)
         stopButton.title = "Done"
         showEnded()
+        signIns?.start()
         ended()
+    }
+
+    /// One sign-in not there when the window opened is taken as made with its code.
+    private func show(signIns keys: Set<String>?, for expected: String) {
+        guard digest == expected, let known, let keys, !keys.isSubset(of: known) else { return }
+        grew = true
+        showEnded()
     }
 
     private func showEnded() {
         state.stringValue = "This code no longer works." + (grew ? " An assistant that signed in with it is in the menu." : "")
     }
 
-    // Marked for clipboard managers as concealed and transient, so none keeps it.
+    // One item, marked for clipboard managers as concealed and transient, so none keeps it.
     @objc private func copied() {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(code.stringValue, forType: .string)
+        let item = NSPasteboardItem()
+        item.setString(code.stringValue, forType: .string)
         for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
-            pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
+            item.setData(Data(), forType: NSPasteboard.PasteboardType(marker))
         }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([item])
     }
 
-    /// Stop: the pairing window, while it is still this code's, and this window.
-    @objc func stopped() {
-        if let digest { stop(digest) }
+    /// Stop: the pairing window, while it is still this code's and works, and this window.
+    @objc private func stopped() {
+        if let digest, watchUntil == nil { stop(digest) }
         window.close()
     }
+
+    /// Closes this window only; the menu closes the pairing window itself.
+    func close() { window.close() }
 
     func windowWillClose(_ notification: Notification) {
         timer?.invalidate()
         timer = nil
         check = nil
+        signIns = nil
         digest = nil
         known = nil
+        watchUntil = nil
         code.stringValue = ""
     }
 }

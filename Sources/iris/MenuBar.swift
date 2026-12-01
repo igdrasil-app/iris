@@ -71,6 +71,16 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         [weak self] in self?.assistantsCheck.start()
     }
     private var connectWindowMade = false
+    // The last pairing window the menu opened, closed with it when the address changes.
+    private var lastCode: (digest: String, expiresAt: Int)?
+
+    private var publicURLNow: String? {
+        (try? publicURLSetting(UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL))) ?? nil
+    }
+
+    private var offersAssistants: Bool {
+        assistantsOffered(server.status, served: server.servedPublicURL, setting: publicURLNow)
+    }
 
     override init() {
         super.init()
@@ -129,12 +139,11 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         shown?.show(shares: [ScopeKind.calendars, .lists, .folders, .contacts].map { kind in
             shareMenu(kind, scopeFile, shareSource(kind, permissions, listed[kind]), remembered: remembered[kind])
         }, sharedEvents: sharedEventsEntry(scopeFile))
-        shown?.show(assistants: assistantsOffered(server.status, served: server.servedPublicURL) ? assistants : .off)
+        shown?.show(assistants: offersAssistants ? assistants : .off)
     }
 
     private func show(assistants answer: AssistantsAnswer) {
         assistants = answer
-        if connectWindowMade, case .rows(let rows) = answer { connectWindow.assistantsRead(Set(rows.map(\.key))) }
         showMenu()
     }
 
@@ -422,11 +431,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         }
     }
 
+    /// The address set now, with what would stop the server from starting with it, worked out off the main thread as
+    /// it looks at the state folder.
     func showPublicAddress() {
-        do {
-            addressWindow.show(current: try publicURLSetting(UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL)))
-        } catch {
-            addressWindow.show(current: nil, problem: "\(error)")
+        let value = UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL)
+        let current = (try? publicURLSetting(value)) ?? nil
+        onStores({ publicURLProblem(value) }) { [weak self] problem in
+            self?.addressWindow.show(current: current, problem: (try? problem.get()) ?? nil)
         }
     }
 
@@ -438,8 +449,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         if let address { defaults.set(address, forKey: RemoteAccessKey.publicURL) } else {
             defaults.removeObject(forKey: RemoteAccessKey.publicURL)
         }
-        // A code shown is for the address before: its window closes, and its pairing window with it.
-        if connectWindowMade && connectWindow.isShown { connectWindow.stopped() }
+        // A code is for the address before: its window closes, and the last pairing window opened, shown or not.
+        if connectWindowMade { connectWindow.close() }
+        if let digest = codeToClose(lastCode) { stopPairing(digest) }
+        lastCode = nil
         server.restart()
         remoteCheck.start()
         assistantsCheck.start()
@@ -464,16 +477,21 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     /// Opens a pairing window, replacing any, as `iris remote connect` does, and shows its code.
     private func connectAssistant() {
-        guard let origin = server.servedPublicURL else { return }
-        let known: Set<String> = if case .rows(let rows) = assistants { Set(rows.map(\.key)) } else { [] }
+        guard offersAssistants, let origin = server.servedPublicURL else { return }
+        let tokens = (defaultStateDir as NSString).expandingTildeInPath + "/" + tokenStoreName
+        // The sign-ins there are as the window opens: one added after it is taken as signed in with its code. None
+        // known when they cannot be read, and then no sign-in is ever claimed.
         onStores({
             try checkStateFolder(defaultStateDir)
-            return try openPairingWindow(pairingPath(defaultStateDir))
+            let window = try openPairingWindow(pairingPath(defaultStateDir))
+            return (window, (try? readTokenStore(tokens)).map { Set($0.map(\.key)) })
         }) { [weak self] result in
             switch result {
-            case .success(let window):
-                self?.connectWindowMade = true
-                self?.connectWindow.show(code: window.code, closesAt: window.expiresAt, origin: origin, known: known)
+            case .success(let (window, known)):
+                guard let self else { return }
+                lastCode = (tokenDigest(window.code), window.expiresAt)
+                connectWindowMade = true
+                connectWindow.show(code: window.code, closesAt: window.expiresAt, origin: origin, known: known)
             case .failure(let error): self?.showProblem("Couldn't open a window to connect an assistant", "\(error)")
             }
         }
@@ -999,15 +1017,6 @@ func remoteStatusLine(_ remote: RemoteAnswer, _ server: RemoteServerStatus, acti
     func toggleOpenAtLogin()
     func chooseAssistant(_ sender: NSMenuItem)
     func showPublicAddress()
-}
-
-/// Whether the menu offers the assistants: only while the switch's own server runs, or is starting, with a public URL.
-func assistantsOffered(_ status: RemoteServerStatus, served: String?) -> Bool {
-    guard status.pid != nil, served != nil else { return false }
-    switch status.phase {
-    case .starting, .on: return true
-    default: return false
-    }
 }
 
 enum AssistantAction: Equatable {

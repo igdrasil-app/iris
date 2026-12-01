@@ -61,7 +61,9 @@ final class AssistantsTests: XCTestCase {
             client("c1", ["https://claude.ai/api/mcp/auth_callback", "https://other.example/cb"]),  // two hosts
             client("c2", ["https://claude.ai/cb", "https://claude.ai/other"], registeredAt: 1_999_500_000),
             client("c3", ["http://127.0.0.1:33418/callback"]),
-            client("c4", ["https://claude%2Eai/cb"]),  // a spoof, kept before registration refused it
+            // A host registration now refuses, in a client store written before it did: never shown.
+            client("c4", ["https://claude%2Eai/cb"]),
+            client("c5", ["http://127.0.0.1:1/cb", "http://127.0.0.1:2/cb"]),  // one host on two ports
         ]
         let grants = [
             grant("g1", client: "c1", connectedAt: seconds - 100, host: "claude.ai"),
@@ -69,43 +71,63 @@ final class AssistantsTests: XCTestCase {
             grant("g9", client: "c1", connectedAt: seconds - 20),          // none kept, and two hosts: not known
             grant("g2", client: "c2"),                                     // none kept, one host; the registration's date
             grant("g3", client: "c3", connectedAt: seconds - 50),
+            grant("g12", client: "c5", connectedAt: seconds - 15),
+            grant("g13", client: "gone", connectedAt: seconds - 1, host: "[::1]:9"),
             grant("g4", client: "gone", connectedAt: seconds - 10),        // its registration removed
             grant("g10", client: "c4", connectedAt: seconds - 30),
-            grant("g11", client: "c1", connectedAt: seconds - 40, host: "claude%2eai"),  // not plain: never shown
+            grant("g11", client: "c1", connectedAt: seconds - 40, host: "claude%2eai"),  // a kept host not plain: unknown
             grant("g5", client: "c2", expiresIn: -1),                      // over: not shown
             grant("g6", client: "c2", connectedAt: seconds - 60, resource: "https://old.example.ts.net/mcp"),
         ]
         let rows = assistantRows(grants, clients, now: now)
-        XCTAssertEqual(rows.map(\.host), [nil, nil, nil, nil, "127.0.0.1:33418", "claude.ai", "claude.ai", "claude.ai",
-                                          "other.example"])
-        XCTAssertEqual(rows.map(\.key), ["g11", "g10", "g9", "g4", "g3", "g2", "g1", "g6", "g8"],
-                       "by host, then by when each connected; one for an address set before too")
-        XCTAssertEqual(rows.map(\.sharesHost), [true, true, true, true, false, true, true, true, false])
-        XCTAssertEqual(rows[5].connected, Date(timeIntervalSince1970: 1_999_500_000))
-        XCTAssertEqual(rows[6].connected, Date(timeIntervalSince1970: TimeInterval(seconds - 100)))
-        XCTAssertEqual(assistantWords(rows[0]).title, "Unknown Assistant")
+        XCTAssertEqual(rows.map(\.host), ["127.0.0.1", "127.0.0.1", "[::1]", "claude.ai", "claude.ai", "claude.ai",
+                                          "other.example", nil, nil, nil, nil], "never a port")
+        XCTAssertEqual(rows.map(\.key), ["g3", "g12", "g13", "g2", "g1", "g6", "g8", "g11", "g10", "g9", "g4"],
+                       "by host, unknown last, then by when each connected; one for an address set before too")
+        XCTAssertEqual(rows.map(\.sharesHost), [true, true, false, true, true, true, false, true, true, true, true])
+        XCTAssertEqual(rows[3].connected, Date(timeIntervalSince1970: 1_999_500_000))
+        XCTAssertEqual(rows[4].connected, Date(timeIntervalSince1970: TimeInterval(seconds - 100)))
+        XCTAssertEqual(assistantWords(rows[7]).title, "Unknown Assistant")
         XCTAssertNil(assistantWords(AssistantRow(host: nil, connected: nil, sharesHost: false, key: "x")).detail)
+        XCTAssertEqual(["a.b", "a.b:8443", "[::1]", "[::1]:9", "127.0.0.1:1"].map(withoutPort), ["a.b", "a.b", "[::1]", "[::1]", "127.0.0.1"])
         // A refresh token alone keeps a grant usable.
         XCTAssertEqual(assistantRows([grant("g7", client: "c3", expiresIn: 86400)], clients,
                                      now: now.addingTimeInterval(7200)).map(\.key), ["g7"])
         XCTAssertEqual(assistantRows([], clients, now: now), [])
 
-        // Disconnect names the one chosen: with its date and time when another has its host.
-        XCTAssertEqual(disconnectQuestion(rows[4]), "Disconnect 127.0.0.1:33418?")
-        let shared = disconnectQuestion(rows[6])
+        // Disconnect names the one chosen: with its date, never a relative one, and time when another has its host.
+        XCTAssertEqual(disconnectQuestion(rows[2]), "Disconnect [::1]?")
+        let shared = disconnectQuestion(rows[4])
         XCTAssertTrue(shared.hasPrefix("Disconnect claude.ai (connected ") && shared.hasSuffix(")?"), shared)
-        XCTAssertEqual(shared, "Disconnect claude.ai (connected \(assistantWords(rows[6]).detail!))?")
+        XCTAssertFalse(shared.contains("Today") || shared.contains("Yesterday"), shared)
         XCTAssertEqual(disconnectQuestion(AssistantRow(host: "a.b", connected: nil, sharesHost: true, key: "x")), "Disconnect a.b?")
     }
 
     func testOffered() {
-        XCTAssertFalse(assistantsOffered(RemoteServerStatus(), served: origin))
-        XCTAssertTrue(assistantsOffered(RemoteServerStatus(phase: .on(port: 8765), pid: 10), served: origin))
-        XCTAssertTrue(assistantsOffered(RemoteServerStatus(phase: .starting, pid: 10), served: origin))
-        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .on(port: 8765), pid: 10), served: nil), "no public URL")
-        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .failed("x"), pid: nil), served: origin))
-        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .outside([8765]), pid: nil), served: origin),
+        let on = RemoteServerStatus(phase: .on(port: 8765), pid: 10)
+        XCTAssertTrue(assistantsOffered(on, served: origin, setting: origin))
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(), served: origin, setting: origin), "off")
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .starting, pid: 10), served: origin, setting: origin),
+                       "not until it is on")
+        XCTAssertFalse(assistantsOffered(on, served: origin, setting: "https://new.example.ts.net"),
+                       "the address changed: not until the server given it is on")
+        XCTAssertFalse(assistantsOffered(on, served: nil, setting: origin), "started without a public URL")
+        XCTAssertFalse(assistantsOffered(on, served: origin, setting: nil), "the address removed")
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .failed("x"), pid: nil), served: origin, setting: origin))
+        XCTAssertFalse(assistantsOffered(RemoteServerStatus(phase: .outside([8765]), pid: nil), served: origin, setting: origin),
                        "a server run outside Iris")
+    }
+
+    /// An address change closes the last pairing window the menu opened, by its digest, while it can still be open.
+    func testAddressChangeClosesTheLastCode() throws {
+        let path = pairingPath(folder)
+        let opened = try openPairingWindow(path, now: now)
+        let last = (digest: tokenDigest(opened.code), expiresAt: opened.expiresAt)
+        XCTAssertNil(codeToClose(nil, now: now))
+        XCTAssertNil(codeToClose(last, now: Date(timeIntervalSince1970: TimeInterval(opened.expiresAt))), "expired: nothing to close")
+        let digest = try XCTUnwrap(codeToClose(last, now: now))
+        XCTAssertTrue(try closePairingWindow(path, only: digest, now: now))
+        XCTAssertNil(try readPairingWindow(path))
     }
 
     func testStopClosesOnlyItsOwnWindow() throws {
