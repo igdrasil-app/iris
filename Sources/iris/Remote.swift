@@ -156,7 +156,7 @@ func remoteState(scopePath: String, tokenPath: String) throws -> RemoteState {
 }
 
 /// The app's defaults domain, read by the command whatever bundle it runs from.
-private let appDomain = "app.igdrasil.iris"
+let appDomain = "app.igdrasil.iris"
 
 /// The object `iris remote status` prints.
 func statusJSON(_ state: RemoteState, publicURL: Any? = nil, stateDir: String = defaultStateDir) -> [String: Any] {

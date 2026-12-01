@@ -98,30 +98,32 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(shownPairingCode("ABCDEFGHJKMN"), "ABCD-EFGH-JKMN")
         XCTAssertNotNil(normalizedPairingCode(newPairingCode()))
 
-        // Each attempt is saved before its code is compared.
-        var savedCount: Int?
-        XCTAssertEqual(try tryPairingCode(pairing, "0000-0000-0000", afterSave: { savedCount = try? readPairingWindow(self.pairing)?.wrongAttempts }),
-                       .wrong(left: maxPairingAttempts - 1))
-        XCTAssertEqual(savedCount, 1)
-        // The right code, typed loosely, closes the window: one window signs in one assistant.
-        XCTAssertEqual(try tryPairingCode(pairing, shownPairingCode(opened.code).lowercased()), .right)
+        // A wrong code changes nothing on disk, and takes no lock.
+        let before = try Data(contentsOf: URL(fileURLWithPath: pairing))
+        try? FileManager.default.removeItem(atPath: pairing + ".lock")
+        for _ in 0..<50 { XCTAssertEqual(try tryPairingCode(pairing, "0000-0000-0000"), .wrong) }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: pairing)), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pairing + ".lock"), "no lock taken")
+        // The right code, typed loosely, after 50 wrong ones, closes the window: one window signs in one assistant.
+        XCTAssertEqual(try tryPairingCode(pairing, shownPairingCode(opened.code).lowercased()),
+                       .right(window: tokenDigest(opened.code), closed: true))
         XCTAssertFalse(FileManager.default.fileExists(atPath: pairing))
         XCTAssertEqual(try tryPairingCode(pairing, opened.code), .closed)
-
-        // Wrong codes leave it open, but for the last of 10,000; the right one after that finds it closed.
-        let next = try openPairingWindow(pairing)
-        XCTAssertEqual(try (1...5).map { _ in try tryPairingCode(pairing, "0000-0000-0000") }.last, .wrong(left: maxPairingAttempts - 5))
-        var nearly = try readPairingWindow(pairing)!
-        nearly.wrongAttempts = maxPairingAttempts - 1
-        try writeStateStore(pairing, nearly, noun: "pairing file", limit: 4096)
-        XCTAssertEqual(try tryPairingCode(pairing, "0000-0000-0000"), .wrong(left: 0))
-        XCTAssertEqual(try tryPairingCode(pairing, next.code), .closed)
 
         // The right code with no code minted leaves the window open; the next try mints and closes it.
         let minting = try openPairingWindow(pairing)
         XCTAssertEqual(try tryPairingCode(pairing, minting.code, mint: { false }), .notMinted)
         XCTAssertEqual(try readPairingWindow(pairing)?.isOpen(at: Int(Date().timeIntervalSince1970)), true)
-        XCTAssertEqual(try tryPairingCode(pairing, minting.code), .right)
+        XCTAssertEqual(try tryPairingCode(pairing, minting.code), .right(window: tokenDigest(minting.code), closed: true))
+
+        // A window the caller holds closed is closed.
+        let held = try openPairingWindow(pairing)
+        XCTAssertEqual(try tryPairingCode(pairing, held.code, refused: { $0 == tokenDigest(held.code) }), .closed)
+
+        // A file written with the old count of wrong codes still reads.
+        try Data(#"{"expiresAt":\#(Int(Date().timeIntervalSince1970) + 60),"sha256":"x","version":1,"wrongAttempts":3}"#.utf8)
+            .write(to: URL(fileURLWithPath: pairing))
+        XCTAssertEqual(try readPairingWindow(pairing)?.sha256, "x")
 
         // Ten minutes, and never longer from now, whatever the clock did.
         let now = Date()
@@ -132,14 +134,14 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(try tryPairingCode(pairing, timed.code, now: now.addingTimeInterval(600)), .closed)
 
         // A typed code that is not one is wrong, never compared with what an empty digest would be.
-        try writeStateStore(pairing, PairingWindow(version: 1, sha256: "", expiresAt: Int(Date().timeIntervalSince1970) + 60,
-                                                   wrongAttempts: 0), noun: "pairing file", limit: 4096)
-        XCTAssertEqual(try tryPairingCode(pairing, ""), .wrong(left: maxPairingAttempts - 1))
+        try writeStateStore(pairing, PairingWindow(version: 1, sha256: "", expiresAt: Int(Date().timeIntervalSince1970) + 60),
+                            noun: "pairing file", limit: 4096)
+        XCTAssertEqual(try tryPairingCode(pairing, ""), .wrong)
 
         // Running it again replaces the window and its code; --close closes it.
         let first = try openPairingWindow(pairing)
         let second = try openPairingWindow(pairing)
-        XCTAssertEqual(try tryPairingCode(pairing, first.code), .wrong(left: maxPairingAttempts - 1))
+        XCTAssertEqual(try tryPairingCode(pairing, first.code), .wrong)
         XCTAssertTrue(try closePairingWindow(pairing))
         XCTAssertFalse(try closePairingWindow(pairing))
         XCTAssertEqual(try tryPairingCode(pairing, second.code), .closed)
@@ -152,12 +154,17 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertTrue(pairingStatus(pairing)["open"] is NSNull)
     }
 
-    /// Sixteen connections at once: every attempt is counted, none lost to another.
+    /// Sixteen connections at once with wrong codes: none fails, and the window is as it was.
     func testAttemptsAtOnce() throws {
         let opened = try openPairingWindow(pairing)
-        DispatchQueue.concurrentPerform(iterations: 16) { _ in _ = try? tryPairingCode(pairing, "0000-0000-0000") }
-        XCTAssertEqual(try readPairingWindow(pairing)?.wrongAttempts, 16)
-        XCTAssertEqual(try tryPairingCode(pairing, opened.code), .right, "wrong codes do not close it")
+        let lock = NSLock()
+        var outcomes: [PairingAttempt] = []
+        DispatchQueue.concurrentPerform(iterations: 16) { _ in
+            let outcome = (try? tryPairingCode(pairing, "0000-0000-0000")) ?? .closed
+            lock.withLock { outcomes.append(outcome) }
+        }
+        XCTAssertEqual(outcomes, Array(repeating: .wrong, count: 16))
+        XCTAssertEqual(try tryPairingCode(pairing, opened.code), .right(window: tokenDigest(opened.code), closed: true))
     }
 
     func testRegistrationNeedsTheWindow() throws {
@@ -191,6 +198,12 @@ final class OAuthAuthorizeTests: XCTestCase {
         // A bad client or redirect URI is a page, whatever else is wrong, window open or not.
         let bad = [("response_type", "token")]
         isPage(get(parameters("iris_c_unknown", extra: bad).filter { $0.0 != "response_type" } + bad), 400, "unknown client")
+        let keep = try String(contentsOfFile: pairing, encoding: .utf8)
+        _ = try closePairingWindow(pairing)
+        isPage(get(parameters("iris_c_unknown").filter { $0.0 != "response_type" } + bad), 400, "unknown client, no window")
+        isPage(get(parameters(client, redirectURI: "https://evil.example/cb")), 400, "unregistered redirect, no window")
+        try writeStateStore(pairing, try JSONDecoder().decode(PairingWindow.self, from: Data(keep.utf8)), noun: "pairing file",
+                            limit: 4096)
         isPage(get(parameters(client).filter { $0.0 != "client_id" }), 400, "no client")
         isPage(get(parameters(client, redirectURI: "https://evil.example/cb")), 400, "unregistered redirect")
         isPage(get(parameters(client, redirectURI: redirect + "/")), 400, "not the same bytes")
@@ -216,7 +229,6 @@ final class OAuthAuthorizeTests: XCTestCase {
             XCTAssertEqual(entry.marks, ["oauth-authorize", "authorize-error", error])
             isPage(post(pairs + [("pairing_code", "0000-0000-0000"), ("decision", "approve")]), 400, "POST " + error)
         }
-        XCTAssertEqual(try readPairingWindow(pairing)?.wrongAttempts, 0, "a refused request tries no code")
 
         // A page whose form would send more than the POST takes is not shown.
         // What the page's form sends at most: its fields percent-encoded, the longest code, and the decision.
@@ -232,7 +244,7 @@ final class OAuthAuthorizeTests: XCTestCase {
 
         // With no window open, even a request that would redirect is a page.
         _ = try closePairingWindow(pairing)
-        isPage(get(parameters(client, extra: []).filter { $0.0 != "response_type" } + bad), 403, "no window")
+        isPage(get(parameters(client, extra: []).filter { $0.0 != "response_type" } + bad), 400, "no window, a bad request")
         isPage(get(parameters(client)), 403, "no window")
     }
 
@@ -252,7 +264,7 @@ final class OAuthAuthorizeTests: XCTestCase {
         let headers = text(reply)
         for header in ["Cache-Control: no-store", "X-Frame-Options: DENY", "X-Content-Type-Options: nosniff",
                        "Referrer-Policy: same-origin",
-                       "Content-Security-Policy: default-src 'none'; style-src \(pageStyleSource); form-action 'self' https://a.example:8443; frame-ancestors 'none'; base-uri 'none'"] {
+                       "Content-Security-Policy: default-src 'none'; style-src \(pageStyleSource); form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"] {
             XCTAssertTrue(headers.contains("\r\n" + header + "\r\n"), header)
         }
         XCTAssertTrue(htmlEscaped("<>\"'&é") == "&lt;&gt;&quot;&#39;&amp;é")
@@ -270,7 +282,7 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(formTarget("http://[::1]:5000/cb"), "http:")
         XCTAssertEqual(formTarget("http://127.0.0.1:5000/cb"), "http:")
         XCTAssertEqual(formTarget("http://localhost:5000/cb"), "http:")
-        XCTAssertEqual(formTarget("https://a.example/cb;x"), "https://a.example")
+        XCTAssertEqual(formTarget("https://192.0.2.1:8443/cb"), "https:", "the scheme alone: an IP literal, a callback that redirects again")
         let loopback = get(parameters(client, redirectURI: "http://[::1]:5000/cb"))
         XCTAssertTrue(String(decoding: loopback.body!, as: UTF8.self).contains("a program on the computer this browser runs on"))
         XCTAssertTrue(text(loopback).contains("form-action 'self' http:;"))
@@ -332,6 +344,7 @@ final class OAuthAuthorizeTests: XCTestCase {
     /// The whole sign-in, through the server's request handling.
     func testFullSignIn() throws {
         let code = try openPairingWindow(pairing).code
+        let windowFile = try Data(contentsOf: URL(fileURLWithPath: pairing))
         let client = try registerClient()
         let state = "s t+a/te=?&"
         let request = parameters(client, state: state)
@@ -352,7 +365,7 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(post(request + [("pairing_code", code), ("decision", "approve")], origin: "https://evil.example").status, 403)
         XCTAssertEqual(post(request + [("pairing_code", code), ("decision", "approve")], noOrigin: true, log: &entry).status, 403)
         XCTAssertEqual(entry.marks, ["oauth-authorize", "authorize-error"])
-        XCTAssertEqual(try readPairingWindow(pairing)?.wrongAttempts, 1)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: pairing)), windowFile, "nothing changed on disk")
 
         let right = post(request + [("pairing_code", shownPairingCode(code)), ("decision", "approve")], log: &entry)
         XCTAssertEqual(right.status, 302)
@@ -370,10 +383,18 @@ final class OAuthAuthorizeTests: XCTestCase {
         let twice = post(request + [("pairing_code", shownPairingCode(code)), ("decision", "approve")], log: &entry)
         XCTAssertEqual(twice.headers.first { $0.0 == "Location" }?.1, right.headers.first { $0.0 == "Location" }?.1)
         XCTAssertEqual(entry.marks, ["oauth-authorize", "code-repeated"])
-        XCTAssertEqual(post(parameters(client, state: state + "x") + [("pairing_code", code), ("decision", "approve")]).status, 403)
-        XCTAssertEqual(server.authorize(parseForm(Data(encoded(request + [("pairing_code", code), ("decision", "approve")]).utf8)),
-                                        submitted: true, uptime: ProcessInfo.processInfo.systemUptime + repeatSubmitMemory + 1)
-            .marks, ["authorize-error", "pairing-closed"], "after 30 seconds, the window is closed")
+        let submit = request + [("pairing_code", code), ("decision", "approve")]
+        let changes = ["response_type": "token", "client_id": "iris_c_other", "redirect_uri": redirect + "x",
+                       "code_challenge": codeChallenge(verifier + "x"), "code_challenge_method": "plain",
+                       "state": state + "x", "resource": "HTTPS://MAC.example.ts.net/mcp", "scope": "",
+                       "pairing_code": "0000-0000-0000"]
+        for (name, value) in changes {
+            let changed = submit.map { $0.0 == name ? ($0.0, value) : $0 }
+            let reply = post(changed)
+            XCTAssertNil(location(reply), "\(name) changed: never the first's redirect")
+            XCTAssertNotEqual(reply.status, 200, name)
+        }
+        XCTAssertNil(location(post(submit.filter { $0.0 != "state" })), "state left out")
 
         // The code gets tokens, without redirect_uri (OAuth 2.1), and the access token reaches /mcp.
         let exchange = send("POST", tokenPath, headers: [("Content-Type", "application/x-www-form-urlencoded")],
@@ -382,6 +403,17 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(exchange.status, 200)
         let access = try XCTUnwrap((try JSONSerialization.jsonObject(with: exchange.body!) as? [String: Any])?["access_token"] as? String)
         XCTAssertEqual(send("POST", "/mcp", headers: [("Authorization", "Bearer \(access)")], body: Data("{}".utf8)).status, 299)
+
+        // The same form once its code was used: a page, never the code again.
+        let used = post(submit, log: &entry)
+        XCTAssertEqual(used.status, 200)
+        XCTAssertNil(location(used))
+        XCTAssertTrue(String(decoding: used.body!, as: UTF8.self).contains("Already connected"))
+        XCTAssertFalse(text(used).contains(issued))
+        XCTAssertEqual(entry.marks, ["oauth-authorize", "code-repeated", "code-spent"])
+        XCTAssertEqual(server.authorize(parseForm(Data(encoded(request + [("pairing_code", code), ("decision", "approve")]).utf8)),
+                                        submitted: true, uptime: ProcessInfo.processInfo.systemUptime + repeatSubmitMemory + 1)
+            .marks, ["authorize-error", "pairing-closed"], "after 30 seconds, it is forgotten: the window is closed")
 
         // The window is closed: the same code again, and a new GET, are pages.
         XCTAssertFalse(FileManager.default.fileExists(atPath: pairing))
@@ -424,14 +456,68 @@ final class OAuthAuthorizeTests: XCTestCase {
                  body: Data(encoded([("grant_type", "authorization_code"), ("code", issued), ("client_id", client),
                                      ("code_verifier", verifier)] + (redirectURI.map { [("redirect_uri", $0)] } ?? [])).utf8)).status
         }
-        XCTAssertEqual(exchange("http://127.0.0.1:3000/cb"), 400, "the registered one, not the request's: refused, and spent")
-        _ = try openPairingWindow(pairing)
+        XCTAssertEqual(exchange("http://127.0.0.1:3000/cb"), 400, "the registered one, not the request's: refused")
+        XCTAssertEqual(exchange("http://127.0.0.1:4000/cb"), 400, "and the code is spent")
         let again = try openPairingWindow(pairing).code
         let second = try XCTUnwrap(query(post(request + [("pairing_code", again), ("decision", "approve")]))["code"])
         XCTAssertEqual(send("POST", tokenPath, headers: [("Content-Type", "application/x-www-form-urlencoded")],
                             body: Data(encoded([("grant_type", "authorization_code"), ("code", second), ("client_id", client),
                                                 ("code_verifier", verifier), ("redirect_uri", "http://127.0.0.1:4000/cb")]).utf8)).status,
                        200, "the request's exactly")
+    }
+
+    /// Two submits at once: the second compares while the first holds the right code, waits for the lock, finds the
+    /// window closed, and gets the first's answer.
+    func testSubmitsAtOnce() throws {
+        let code = try openPairingWindow(pairing).code
+        let client = try registerClient()
+        let submit = parameters(client) + [("pairing_code", code), ("decision", "approve")]
+        var first: Reply?
+        server.beforePairingLock = { [unowned self] in
+            self.server.beforePairingLock = nil
+            first = self.post(submit)    // runs whole, minting and closing, before this one takes the lock
+        }
+        let second = post(submit)
+        XCTAssertEqual(first?.status, 302)
+        XCTAssertEqual(second.status, 302)
+        XCTAssertEqual(location(second), location(first!), "the same answer, the same code")
+    }
+
+    /// A window whose file could not be removed after a mint is held closed: it never mints again.
+    func testUnremovedWindow() throws {
+        let code = try openPairingWindow(pairing).code
+        let client = try registerClient()
+        let submit = parameters(client) + [("pairing_code", code), ("decision", "approve")]
+        server.beforePairingLock = { [unowned self] in chmod(self.folder, 0o500) }
+        defer { chmod(folder, 0o700) }
+        var entry = LogEntry()
+        let right = post(submit, log: &entry)
+        chmod(folder, 0o700)
+        server.beforePairingLock = nil
+        XCTAssertEqual(right.status, 302)
+        XCTAssertEqual(entry.marks, ["oauth-authorize", "code-issued", "pairing-failed"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pairing), "the file is still there")
+        XCTAssertEqual(get(parameters(client)).status, 403, "but the window is closed")
+        XCTAssertNil(location(post(parameters(client, state: "other") + [("pairing_code", code), ("decision", "approve")])))
+        let body = try JSONSerialization.data(withJSONObject: ["redirect_uris": [redirect]])
+        XCTAssertEqual(send("POST", registerPath, headers: [("Content-Type", "application/json")], body: body).status, 403)
+        _ = try openPairingWindow(pairing)
+        XCTAssertEqual(get(parameters(client)).status, 200, "a new window opens")
+    }
+
+    /// When the client store is full, a new window makes room: clients registered before it, signing in nowhere, give
+    /// way at once, however young.
+    func testFullStoreAcrossWindows() throws {
+        _ = try openPairingWindow(pairing)
+        let start = Date()
+        let body = try JSONSerialization.data(withJSONObject: ["redirect_uris": [redirect]])
+        for index in 0..<maxClients {
+            XCTAssertEqual(server.register(body, now: start, uptime: TimeInterval(index * 10)).status, 201)
+        }
+        XCTAssertEqual(server.register(body, now: start, uptime: 1000).status, 503, "full of young clients")
+        _ = try openPairingWindow(pairing, now: start.addingTimeInterval(5))
+        XCTAssertEqual(server.register(body, now: start.addingTimeInterval(6), uptime: 1010).status, 201, "a new window")
+        XCTAssertEqual(try readClientStore(server.clientStore).count, maxClients)
     }
 
     /// With OAuth off, /authorize answers as any unknown path (also in OAuthServerTests.testOffAnswersAsUnknown).

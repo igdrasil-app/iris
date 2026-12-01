@@ -19,7 +19,10 @@ final class OAuthServerTests: XCTestCase {
 
     /// With a pairing window open at `now`, as registration needs.
     private func register(_ body: Data, now: Date = Date()) -> OAuthReply {
-        _ = try! openPairingWindow(server.pairingFile, now: now)
+        // A window is opened only when none is open at `now`: opening one starts the minute's count again.
+        if (try? readPairingWindow(server.pairingFile))??.isOpen(at: Int(now.timeIntervalSince1970)) != true {
+            _ = try! openPairingWindow(server.pairingFile, now: now)
+        }
         return server.register(body, now: now, uptime: tick())
     }
 

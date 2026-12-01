@@ -7,28 +7,29 @@ import Foundation
 
 let pairingFileName = "http-oauth-pairing"
 let pairingWindowSeconds = 600
-/// Wrong codes are counted, but a window closes only at this many: a stranger who can reach the server must not be
-/// able to close the owner's window, and 10,000 guesses of 60 bits get nowhere.
-let maxPairingAttempts = 10_000
+/// 60 bits: a wrong code changes nothing, so a stranger cannot close the owner's window by guessing, and a million
+/// guesses in a window's 10 minutes have about one chance in a trillion.
 let pairingCodeLength = 12
 private let pairingFileLimit = 4096
 
 /// Crockford's base32 without I, L, O and U, which read as other characters: 12 of them are 60 bits.
 private let pairingAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 
-/// The window as the pairing file holds it: the code's SHA-256 digest only, when it closes (wall time, seconds since
-/// 1970), and the wrong codes entered so far.
+/// The window as the pairing file holds it: the code's SHA-256 digest only, and when it closes (wall time, seconds
+/// since 1970). A file written with a count of wrong codes, as before, still reads; the count is ignored.
 struct PairingWindow: Codable, Equatable, Versioned {
     var version: Int
     var sha256: String
     var expiresAt: Int
-    var wrongAttempts: Int
 
-    /// Open until it expires or the last wrong code. A window that would close more than `pairingWindowSeconds` from
-    /// now is closed: a clock set back never keeps one open longer than that.
+    /// Open until it expires. A window that would close more than `pairingWindowSeconds` from now is closed: a clock
+    /// set back never keeps one open longer than that.
     func isOpen(at seconds: Int) -> Bool {
-        seconds < expiresAt && expiresAt - seconds <= pairingWindowSeconds && wrongAttempts < maxPairingAttempts
+        seconds < expiresAt && expiresAt - seconds <= pairingWindowSeconds
     }
+
+    /// When it opened.
+    var openedAt: Int { expiresAt - pairingWindowSeconds }
 }
 
 func pairingPath(_ stateDir: String) -> String {
@@ -79,7 +80,7 @@ func openPairingWindow(_ path: String, now: Date = Date()) throws -> (code: Stri
     let code = newPairingCode()
     let expiresAt = Int(now.timeIntervalSince1970) + pairingWindowSeconds
     try withScopeLock(path) {
-        try writeStateStore(path, PairingWindow(version: 1, sha256: tokenDigest(code), expiresAt: expiresAt, wrongAttempts: 0),
+        try writeStateStore(path, PairingWindow(version: 1, sha256: tokenDigest(code), expiresAt: expiresAt),
                             noun: "pairing file", limit: pairingFileLimit)
     }
     return (code, expiresAt)
@@ -103,31 +104,32 @@ private func removePairingFile(_ path: String) throws {
 }
 
 enum PairingAttempt: Equatable {
-    case closed               // no window open: none, expired, or closed by wrong codes
-    case wrong(left: Int)     // 0 when this one closed the window
-    case right                // a code was minted, and the window is closed: it signs in one assistant
+    case closed               // no window open: none, expired, closed, or `refused`
+    case wrong                // nothing changed
+    case right(window: String, closed: Bool)  // a code was minted; `closed`: the file was removed
     case notMinted            // the right code, but no code could be minted: the window stays open
 }
 
-/// One code entered at /authorize, under the pairing file's lock. The attempt is counted and saved before the code is
-/// compared, so attempts made at once can never compare more than `maxPairingAttempts` codes. For the right code, `mint`
-/// runs under the lock, and the window closes only when it made a code. `afterSave` is for tests.
-func tryPairingCode(_ path: String, _ typed: String, now: Date = Date(), afterSave: () -> Void = {},
-                    mint: () -> Bool = { true }) throws -> PairingAttempt {
-    try withScopeLock(path) {
-        guard var window = try readPairingWindow(path), window.isOpen(at: Int(now.timeIntervalSince1970)) else {
+/// One code entered at /authorize. A wrong code is compared, in constant time, with the digest read without the lock,
+/// and changes nothing, so no number of them can close the window or hold its lock. Only the right code takes the
+/// lock: the window is read and compared again, `mint` runs, and the window closes only once a code exists.
+/// `refused`: windows, by digest, the caller holds closed. `beforeLock` is for tests.
+func tryPairingCode(_ path: String, _ typed: String, now: Date = Date(), refused: (String) -> Bool = { _ in false },
+                    beforeLock: () -> Void = {}, mint: () -> Bool = { true }) throws -> PairingAttempt {
+    func open(_ window: PairingWindow?) -> PairingWindow? {
+        guard let window, window.isOpen(at: Int(now.timeIntervalSince1970)), !refused(window.sha256) else { return nil }
+        return window
+    }
+    guard let seen = open(try readPairingWindow(path)) else { return .closed }
+    guard let code = normalizedPairingCode(typed), sameDigest(tokenDigest(code), seen.sha256) else { return .wrong }
+    beforeLock()
+    return try withScopeLock(path) {
+        guard let window = open(try readPairingWindow(path)), sameDigest(tokenDigest(code), window.sha256) else {
             return .closed
         }
-        window.wrongAttempts += 1
-        try writeStateStore(path, window, noun: "pairing file", limit: pairingFileLimit)
-        afterSave()
-        if let code = normalizedPairingCode(typed), sameDigest(tokenDigest(code), window.sha256) {
-            guard mint() else { return .notMinted }
-            try removePairingFile(path)
-            return .right
-        }
-        if window.wrongAttempts >= maxPairingAttempts { try removePairingFile(path) }
-        return .wrong(left: maxPairingAttempts - window.wrongAttempts)
+        guard mint() else { return .notMinted }
+        // The code exists now: a window that cannot be removed is still answered as signed in.
+        return .right(window: window.sha256, closed: (try? removePairingFile(path)) != nil)
     }
 }
 
@@ -144,15 +146,15 @@ struct RemoteConnect: ParsableCommand {
         commandName: "connect",
         abstract: "Open a 10-minute window in which one assistant can sign in to iris mcp --http with OAuth, and show its pairing code.",
         discussion: """
-            For you at this Mac, not for agents: it is not an MCP tool, over stdio or HTTP. It works only with a server the Iris app's Remote access switch started with a public URL (defaults key remoteAccessPublicURL), whether or not that server runs now.
+            For you at this Mac, not for agents: it is not an MCP tool, over stdio or HTTP. It works only with a server the Iris app's Remote access switch started with a public URL (defaults key remoteAccessPublicURL), whether or not that server runs now; with no usable public URL set it still opens the window, and warns on stderr that no server will accept it until one is.
 
             Open the window, then add the connector in the assistant with <public URL>/mcp. Its browser opens <public URL>/authorize, a page that names where the sign-in returns to and asks for the code. Enter the code printed here, only if you opened this window yourself just now: a link someone else sent you can look the same. The assistant then gets the access set in Iris, nothing more.
 
-            While the window is open, and only then, the server registers assistants (/register) and shows the sign-in page. The window closes after 10 minutes, at the first right code (one window signs in one assistant), or with --close; a wrong code does not close it (the code has 60 bits, and wrong codes are counted: only 10,000 close it). Running this again closes any open window and opens a new one with a new code. Anyone who can reach the public URL can still register while a window is open, up to the registration limits, and so crowd it; if the assistant cannot register, open a new window and try again.
+            While the window is open, and only then, the server registers assistants (/register) and shows the sign-in page. The window closes after 10 minutes, at the first right code (one window signs in one assistant), or with --close; a wrong code changes nothing, so a stranger cannot close it by guessing (the code has 60 bits: a million guesses in the 10 minutes have about one chance in a trillion). Running this again closes any open window and opens a new one with a new code. Anyone who can reach the public URL can still register while a window is open, up to the registration limits, and so crowd it; if the assistant cannot register, open a new window and try again: registrations made before it give way to new ones.
 
             Prints one JSON object: code, the pairing code, 12 characters, as XXXX-XXXX-XXXX (dashes, spaces and case do not matter when it is entered), and closesAt, when the window closes (ISO 8601). With --close: closed, whether a window was open.
 
-            The window is the file http-oauth-pairing in the state folder: the code's SHA-256 digest only, never the code, when the window closes, and the wrong codes so far; mode 600, replaced whole under its own lock, removed when the window closes. The server reads it at each /register and /authorize request.
+            The window is the file http-oauth-pairing in the state folder: the code's SHA-256 digest only, never the code, and when the window closes; mode 600, replaced whole under its own lock, removed when the window closes. The server reads it at each /register and /authorize request.
             """
     )
 
@@ -161,6 +163,9 @@ struct RemoteConnect: ParsableCommand {
 
     @Flag(help: "Close the window instead of opening one.")
     var close = false
+
+    @Option(help: "A public URL to check in place of the one the switch passes (remoteAccessPublicURL), as iris remote status.")
+    var publicURL: String?
 
     func run() throws {
         let directory = stateDir ?? defaultStateDir
@@ -171,6 +176,12 @@ struct RemoteConnect: ParsableCommand {
             object = ["closed": try closePairingWindow(path)]
         } else {
             let window = try openPairingWindow(path)
+            let setting: Any? = publicURL ?? CFPreferencesCopyAppValue(RemoteAccessKey.publicURL as CFString, appDomain as CFString)
+            if (try? publicURLSetting(setting)) ?? nil == nil || publicURLProblem(setting, stateDir: directory) != nil {
+                FileHandle.standardError.write(Data(("warning: no public URL a server would start with is set, so no server "
+                    + "will accept this window until one is: defaults write app.igdrasil.iris remoteAccessPublicURL "
+                    + "https://<host>, then turn the Remote access switch off and on (iris remote status says what is wrong)\n").utf8))
+            }
             object = ["code": shownPairingCode(window.code),
                       "closesAt": iso(Date(timeIntervalSince1970: TimeInterval(window.expiresAt)))]
         }

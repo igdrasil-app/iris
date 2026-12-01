@@ -87,8 +87,7 @@ extension AuthorizationServer {
     /// true for the POST of the page's form. Every answer is a page but one: the redirect with a code, after the right
     /// pairing code (OAuth 2.1 7.12.2: no redirect before the owner is known).
     func authorize(_ form: [String: String]?, submitted: Bool, now: Date = Date(),
-                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
-                   afterAttemptSaved: () -> Void = {}) -> AuthorizeReply {
+                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> AuthorizeReply {
         guard let form else { return errorPage(.malformed) }
         let redirectURI: String
         switch checkClient(form) {
@@ -104,33 +103,49 @@ extension AuthorizationServer {
             default: return errorPage(.malformed)
             }
         }
-        // A form sent twice (a double click, a reload) gets the answer the first got, while it is fresh.
-        let key = form["pairing_code"].flatMap(normalizedPairingCode).map { submitKey(form, redirectURI: redirectURI, code: $0) }
-        if submitted, let key, let location = repeatedSubmit(key, uptime: uptime) {
-            return AuthorizeReply(answer: .redirect(location), marks: ["code-repeated"])
-        }
         let request: AuthorizeRequest
-        switch check(form, redirectURI: redirectURI, now: now) {
+        switch check(form, redirectURI: redirectURI) {
         case .answered(let reply): return reply
         case .valid(let valid): request = valid
         }
         guard submitted else {
+            do {
+                guard try openWindow(now: now) != nil else { return errorPage(.noWindow, mark: "pairing-closed") }
+            } catch {
+                return errorPage(.unavailable, mark: "pairing-failed")
+            }
             // The form must come back whole: a page whose form would send more than the POST takes is not shown.
             guard formBody(request.fields).utf8.count <= maxOAuthBody else { return errorPage(.tooLong) }
             return AuthorizeReply(answer: .page(status: 200, html: consentPage(request),
                                                 formTarget: formTarget(request.redirectURI)),
                                   marks: ["authorize-page"])
         }
+        // A form sent twice (a double click, a reload) gets the answer the first got, while its code is unused.
+        let key = form["pairing_code"].flatMap(normalizedPairingCode).map { submitKey(form, code: $0) }
+        func repeated() -> AuthorizeReply? {
+            guard let key, let found = repeatedSubmit(key, uptime: uptime) else { return nil }
+            switch found {
+            case .unused(let location): return AuthorizeReply(answer: .redirect(location), marks: ["code-repeated"])
+            case .spent:
+                return AuthorizeReply(answer: .page(status: 200, html: messagePage("Already connected",
+                    "Already connected. You can close this tab."), formTarget: nil), marks: ["code-repeated", "code-spent"])
+            }
+        }
+        if let answer = repeated() { return answer }
         var location: String?
         let attempt: PairingAttempt
         do {
-            attempt = try tryPairingCode(pairingFile, form["pairing_code"] ?? "", now: now, afterSave: afterAttemptSaved) {
+            attempt = try tryPairingCode(pairingFile, form["pairing_code"] ?? "", now: now, refused: isSpentWindow,
+                                         beforeLock: { beforePairingLock?() }) {
                 guard let code = mintCode(client: request.client, redirectURI: request.redirectURI,
                                           challenge: request.challenge, resource: protectedResource(origin), uptime: uptime) else {
                     return false
                 }
-                location = redirectLocation(request.redirectURI, [("code", code)]
+                let minted = redirectLocation(request.redirectURI, [("code", code)]
                     + (request.state.map { [("state", $0)] } ?? []) + [("iss", origin)])
+                location = minted
+                // Remembered under the pairing lock, so a second submit that waited for it finds it.
+                if let key { rememberSubmit(key, location: minted, code: code, uptime: uptime) }
                 return true
             }
         } catch {
@@ -138,20 +153,18 @@ extension AuthorizationServer {
         }
         switch attempt {
         case .closed:
-            return errorPage(.noWindow, mark: "pairing-closed")
-        case .wrong(let left):
-            let text = left == 0
-                ? "That code is not the one shown on the Mac, and the pairing window is now closed. Open a new one on your "
-                    + "Mac (iris remote connect) and start the sign-in again."
-                : "That code is not the one shown on the Mac. Go back, check the code on your Mac, and enter it again."
-            return AuthorizeReply(answer: .page(status: 400, html: messagePage("Wrong pairing code", text), formTarget: nil),
-                                  marks: ["pairing-wrong"] + (left == 0 ? ["pairing-closed"] : []))
+            return repeated() ?? errorPage(.noWindow, mark: "pairing-closed")
+        case .wrong:
+            return AuthorizeReply(answer: .page(status: 400, html: messagePage("Wrong pairing code",
+                "That code is not the one shown on the Mac. Go back, check the code on your Mac, and enter it again."),
+                                                formTarget: nil), marks: ["pairing-wrong"])
         case .notMinted:
             return errorPage(.busy, mark: "code-limit")
-        case .right:
+        case .right(let window, let closed):
             guard let location else { return errorPage(.busy, mark: "code-limit") }
-            if let key { rememberSubmit(key, location: location, uptime: uptime) }
-            return AuthorizeReply(answer: .redirect(location), marks: ["code-issued"])
+            // The file could not be removed: this server holds the window closed until a new one opens.
+            if !closed { spendWindow(window) }
+            return AuthorizeReply(answer: .redirect(location), marks: ["code-issued"] + (closed ? [] : ["pairing-failed"]))
         }
     }
 
@@ -173,15 +186,8 @@ extension AuthorizationServer {
         return .success(redirectURI)
     }
 
-    /// The window, then every other parameter. Each problem is a page, never a redirect.
-    private func check(_ form: [String: String], redirectURI: String, now: Date) -> AuthorizeCheck {
-        do {
-            guard try readPairingWindow(pairingFile)?.isOpen(at: Int(now.timeIntervalSince1970)) == true else {
-                return .answered(errorPage(.noWindow, mark: "pairing-closed"))
-            }
-        } catch {
-            return .answered(errorPage(.unavailable, mark: "pairing-failed"))
-        }
+    /// Every parameter but the client, the redirect URI and the window. Each problem is a page, never a redirect.
+    private func check(_ form: [String: String], redirectURI: String) -> AuthorizeCheck {
         let state = form["state"]
         if let state, !(state.utf8.count <= maxStateLength && state.utf8.allSatisfy({ (0x20...0x7E).contains($0) })) {
             return .answered(errorPage(.badState))
@@ -201,10 +207,10 @@ extension AuthorizationServer {
                                        state: state, fields: submittedNames.compactMap { name in form[name].map { (name, $0) } }))
     }
 
-    /// What makes two submits the same: every parameter the code is bound to or sent with, and the code typed.
-    private func submitKey(_ form: [String: String], redirectURI: String, code: String) -> String {
-        let values = [form["client_id"], redirectURI, form["code_challenge"], form["state"], form["resource"], form["scope"]]
-        return tokenDigest((values.map { $0.map { "1" + $0 } ?? "0" } + [tokenDigest(code)]).joined(separator: "\u{1}"))
+    /// What makes two submits the same: every field the form sends, each hashed on its own (so no two forms run
+    /// together the same), and the code typed, normalised.
+    private func submitKey(_ form: [String: String], code: String) -> String {
+        tokenDigest((submittedNames.map { tokenDigest(form[$0].map { "1" + $0 } ?? "0") } + [tokenDigest(code)]).joined())
     }
 }
 
@@ -248,17 +254,12 @@ func percentEncoded(_ value: String) -> String {
     }.joined()
 }
 
-/// The CSP source of the redirect URI's origin, for form-action: a browser applies it to the redirect after the form
-/// is sent. A host CSP cannot spell (an IPv6 literal, [::1]) gives the scheme alone; nothing of the URI goes into the
-/// header unless it is only letters, digits, dots and dashes.
+/// The CSP source the page's form may lead to: the redirect URI's scheme alone, https: or http: for a loopback one.
+/// Browsers apply form-action to every redirect after the form is sent, so a client's callback that redirects again, or
+/// one at an IP literal (which CSP host matching does not match), would be blocked by its origin; the form's own action
+/// is fixed and the page runs no script.
 func formTarget(_ redirectURI: String) -> String {
-    // CSP3 host matching does not match IP literals but 127.0.0.1; every loopback redirect gets http: alone.
-    guard redirectURI.hasPrefix("https://") else { return "http:" }
-    let scheme = "https"
-    guard let parts = URLComponents(string: redirectURI), let host = parts.percentEncodedHost, !host.isEmpty,
-          host.utf8.allSatisfy({ (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0)
-              || $0 == 0x2E || $0 == 0x2D }) else { return scheme + ":" }
-    return scheme + "://" + host + (parts.port.map { ":\($0)" } ?? "")
+    redirectURI.hasPrefix("https://") ? "https:" : "http:"
 }
 
 /// Every scalar HTML reads as markup escaped, one by one, for text and quoted attributes alike, as `noteHTML` does.
@@ -326,7 +327,7 @@ func consentPage(_ request: AuthorizeRequest) -> String {
 }
 
 /// The headers of every /authorize page: never cached, never framed, no script, the form only to this origin and the
-/// redirect's. Referrer-Policy same-origin keeps Origin on the form's POST (Fetch sends null for no-referrer) and
+/// redirect's scheme. Referrer-Policy same-origin keeps Origin on the form's POST (Fetch sends null for no-referrer) and
 /// sends no Referer to the client.
 func pageHeaders(formTarget: String?) -> [(String, String)] {
     let formAction = formTarget.map { "'self' " + $0 } ?? "'none'"

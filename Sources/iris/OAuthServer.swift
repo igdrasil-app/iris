@@ -215,8 +215,13 @@ final class AuthorizationServer {
     private var codes: [String: AuthorizationCode] = [:]     // by the code's digest
     private var registrations: [TimeInterval] = []            // uptimes of the last minute's registrations
     private var registrationWindow: String?                   // the window they were made in, by its code's digest
-    /// A sign-in's answer, by the digest of what was submitted, kept `repeatSubmitMemory` seconds (system uptime).
-    private var submitted: [String: (location: String, until: TimeInterval)] = [:]
+    /// A sign-in's answer, by the digest of what was submitted, with its code's digest, kept `repeatSubmitMemory`
+    /// seconds (system uptime).
+    private var submitted: [String: (location: String, code: String, until: TimeInterval)] = [:]
+    /// Windows, by their code's digest, that signed in an assistant but whose file could not be removed: never again.
+    private var spentWindows: Set<String> = []
+    /// For tests: runs once a right pairing code was compared, before the pairing file's lock is taken.
+    var beforePairingLock: (() -> Void)?
     /// For tests only: runs once an exchange has saved its grant, before it looks for a replay.
     var afterGrantSaved: (() -> Void)?
 
@@ -247,16 +252,34 @@ final class AuthorizationServer {
         }
     }
 
-    /// The answer a sign-in submitted just now got, for the same submit again.
-    func repeatedSubmit(_ key: String, uptime: TimeInterval) -> String? {
+    enum Repeat: Equatable {
+        case unused(String)    // the Location the first got; its code not yet exchanged
+        case spent             // its code was exchanged (or is gone): never sent again
+    }
+
+    /// What a sign-in submitted just now got, for the same submit again.
+    func repeatedSubmit(_ key: String, uptime: TimeInterval) -> Repeat? {
         lock.withLock {
             submitted = submitted.filter { $0.value.until > uptime }
-            return submitted[key]?.location
+            guard let entry = submitted[key] else { return nil }
+            guard let code = codes[entry.code], !code.spent, code.expires > uptime else { return .spent }
+            return .unused(entry.location)
         }
     }
 
-    func rememberSubmit(_ key: String, location: String, uptime: TimeInterval) {
-        lock.withLock { submitted[key] = (location, uptime + repeatSubmitMemory) }
+    func rememberSubmit(_ key: String, location: String, code: String, uptime: TimeInterval) {
+        lock.withLock { submitted[key] = (location, tokenDigest(code), uptime + repeatSubmitMemory) }
+    }
+
+    func isSpentWindow(_ digest: String) -> Bool { lock.withLock { spentWindows.contains(digest) } }
+
+    func spendWindow(_ digest: String) { _ = lock.withLock { spentWindows.insert(digest) } }
+
+    /// The window open now, as this server sees it: nil when none is, or the one open has signed in an assistant.
+    func openWindow(now: Date) throws -> PairingWindow? {
+        guard let window = try readPairingWindow(pairingFile), window.isOpen(at: Int(now.timeIntervalSince1970)),
+              !isSpentWindow(window.sha256) else { return nil }
+        return window
     }
 
     /// Clients with a code that has not expired, or one being exchanged: a sign-in under way.
@@ -270,8 +293,9 @@ final class AuthorizationServer {
     /// else it sends is ignored, as RFC 7591 asks.
     func register(_ body: Data, now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> OAuthReply {
         // Only while the owner's pairing window is open: before the body is parsed, a store written or a slot taken.
+        let window: PairingWindow
         do {
-            guard let window = try readPairingWindow(pairingFile), window.isOpen(at: Int(now.timeIntervalSince1970)) else {
+            guard let open = try openWindow(now: now) else {
                 var reply = oauthError("access_denied", "registration is open only while the owner has opened a pairing "
                     + "window on the Mac (iris remote connect); open one there, then add the connector", status: 403)
                 reply.marks = ["register-closed"]
@@ -279,8 +303,9 @@ final class AuthorizationServer {
             }
             // A new window starts the minute's count again, so registrations made before it cannot crowd it.
             lock.withLock {
-                if registrationWindow != window.sha256 { registrations = []; registrationWindow = window.sha256 }
+                if registrationWindow != open.sha256 { registrations = []; registrationWindow = open.sha256 }
             }
+            window = open
         } catch {
             return storeFailure("pairing-failed")
         }
@@ -345,7 +370,10 @@ final class AuthorizationServer {
                 clients.removeAll { !live.contains($0.id) && $0.registeredAt + unusedClientLifetime <= seconds }
                 if clients.count >= maxClients {
                     let evictable = clients.indices.filter {
-                        !live.contains(clients[$0].id) && clients[$0].registeredAt + newClientGrace <= seconds
+                        // One registered before this window opened gives way at once: a new window is the remedy
+                        // for one crowded by registrations.
+                        !live.contains(clients[$0].id)
+                            && (clients[$0].registeredAt + newClientGrace <= seconds || clients[$0].registeredAt < window.openedAt)
                     }
                     if let oldest = evictable.min(by: { clients[$0].registeredAt < clients[$1].registeredAt }) {
                         clients.remove(at: oldest)
