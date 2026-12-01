@@ -2,18 +2,18 @@ import CryptoKit
 import Foundation
 
 // `iris mcp --http --public-url` as an OAuth protected resource: the metadata document, the 401's challenge, and
-// the store of the access tokens it accepts besides the static token. Nothing here issues a token.
+// the store of the access tokens it accepts besides the static token. They are issued in OAuthServer.swift.
 
 /// RFC 9728 puts the well-known string between the host and the resource's path, /mcp. Only there: a document at
 /// the root would have to name the origin as its resource (RFC 9728 3.3), and tokens are for /mcp alone.
 let metadataPath = "/.well-known/oauth-protected-resource/mcp"
 /// The one scope a grant may hold now.
 let grantScope = "mcp"
-private let issuedSlack = 300
+let issuedSlack = 300
 
 let tokenStoreName = "http-oauth-tokens"
 let maxGrants = 64
-private let tokenStoreLimit = 65536
+private let tokenStoreLimit = 131072
 
 /// The owner's public origin, as the server takes it: https, a lower-case host name of at least two labels, an
 /// optional port other than 443, and nothing else, so it can go into a header's quoted value as it is.
@@ -44,8 +44,9 @@ private func isHostName(_ host: Substring) -> Bool {
 /// The resource a token must be issued for: the MCP endpoint at the public origin.
 func protectedResource(_ origin: String) -> String { origin + "/mcp" }
 
-/// The RFC 9728 document. No scopes_supported: a client would ask for what it lists, and scopes are not settled yet;
-/// no resource_name, which would only tell anyone what answers here.
+/// The RFC 9728 document. No scopes_supported, here or in the authorization server's metadata: a client that is
+/// told none asks for none, and every grant gets the one scope there is, mcp. No resource_name, which would only
+/// tell anyone what answers here.
 func resourceMetadata(_ origin: String) -> [String: Any] {
     ["resource": protectedResource(origin), "authorization_servers": [origin], "bearer_methods_supported": ["header"]]
 }
@@ -55,8 +56,10 @@ func oauthChallenge(_ origin: String, presented: Bool) -> String {
     #"Bearer resource_metadata="\#(origin + metadataPath)""# + (presented ? #", error="invalid_token""# : "")
 }
 
-/// One sign-in: its access token and, once tokens are issued, its refresh token, kept as SHA-256 digests only.
-/// Revoking it removes the row.
+/// One sign-in: its access token and refresh token, kept as SHA-256 digests only. Revoking it removes the row.
+/// `id` names the grant inside its refresh tokens (`refreshToken`), so a refresh token that names it but is no
+/// longer its current one is known to be a rotated one presented again. Version 1 of the store, with `id` optional:
+/// a grant written before refresh tokens were issued has none and cannot be refreshed.
 struct OAuthGrant: Codable, Equatable {
     struct Token: Codable, Equatable {
         var sha256: String         // lower-case hex of the token's UTF-8 bytes
@@ -65,9 +68,16 @@ struct OAuthGrant: Codable, Equatable {
     var client: String
     var resource: String
     var scope: String
-    var issuedAt: Int
+    var issuedAt: Int              // when its tokens were last issued
     var access: Token
     var refresh: Token?
+    var id: String? = nil
+
+    /// What makes it the same grant across a change: its access digest changes at each refresh.
+    var key: String { id ?? access.sha256 }
+
+    /// Whether it can still be used, its access token or its refresh token.
+    func isLive(at seconds: Int) -> Bool { max(access.expiresAt, refresh?.expiresAt ?? 0) > seconds }
 }
 
 private struct TokenStore: Codable {
@@ -84,34 +94,52 @@ func tokenDigest(_ token: String) -> String {
 /// one with a second name (a hard link to an old store would bring back revoked grants), too long, or not version 1
 /// is an error, and the caller accepts no OAuth token.
 func readTokenStore(_ path: String) throws -> [OAuthGrant] {
-    var info = stat()
-    if lstat(path, &info) != 0 && errno == ENOENT { return [] }
-    let data = try readPrivateFile(path, noun: "token store", recipe: "remove it", limit: tokenStoreLimit, followLinks: false,
-                                   oneName: true)
-    guard let store = try? JSONDecoder().decode(TokenStore.self, from: data), store.version == 1 else {
-        throw IrisError("\(path) is not a token store Iris can read")
-    }
-    return store.grants
+    try readStateStore(path, TokenStore.self, noun: "token store", limit: tokenStoreLimit)?.grants ?? []
 }
 
 /// Changes the store under its own lock (`<path>.lock`, the scope file's kind of lock: the folder's lock is the
-/// server's for its life) and replaces it whole, owner-only, so a reader sees the old store or the new.
+/// server's for its life) and replaces it whole, owner-only, so a reader sees the old store or the new. A change that
+/// changes nothing writes nothing.
 func updateTokenStore(_ path: String, _ change: (inout [OAuthGrant]) throws -> Void) throws {
     try withScopeLock(path) {
-        var grants = try readTokenStore(path)
-        let before = Set(grants.map(\.access.sha256))
+        let before = try readTokenStore(path)
+        var grants = before
         try change(&grants)
+        guard grants != before else { return }
         // A change that adds no grant, a revocation above all, is never refused for the count.
-        guard grants.count <= maxGrants || grants.allSatisfy({ before.contains($0.access.sha256) }) else {
+        let keys = Set(before.map(\.key))
+        guard grants.count <= maxGrants || grants.allSatisfy({ keys.contains($0.key) }) else {
             throw IrisError("at most \(maxGrants) sign-ins are kept; revoke one first")
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(TokenStore(version: 1, grants: grants))
-        guard data.count <= tokenStoreLimit else { throw IrisError("the token store would be too long to read") }
-        try replacePrivateFile(path, data, followLinks: false)
+        try writeStateStore(path, TokenStore(version: 1, grants: grants), noun: "token store", limit: tokenStoreLimit)
     }
 }
+
+/// A store file in the state folder, decoded; nil when there is none. Refused as `readTokenStore` says.
+func readStateStore<Store: Decodable & Versioned>(_ path: String, _ type: Store.Type, noun: String, limit: Int) throws -> Store? {
+    var info = stat()
+    if lstat(path, &info) != 0 && errno == ENOENT { return nil }
+    let data = try readPrivateFile(path, noun: noun, recipe: "remove it", limit: limit, followLinks: false, oneName: true)
+    guard let store = try? JSONDecoder().decode(type, from: data), store.version == 1 else {
+        throw IrisError("\(path) is not a \(noun) Iris can read")
+    }
+    return store
+}
+
+/// Replaces a store file whole, owner-only; the caller holds its lock.
+func writeStateStore<Store: Encodable>(_ path: String, _ store: Store, noun: String, limit: Int) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    let data = try encoder.encode(store)
+    guard data.count <= limit else { throw IrisError("the \(noun) would be too long to read") }
+    try replacePrivateFile(path, data, followLinks: false)
+}
+
+protocol Versioned {
+    var version: Int { get }
+}
+
+extension TokenStore: Versioned {}
 
 /// Whether `token` is the access token of a grant for `resource` and `grantScope` that has not expired. Every grant is compared,
 /// each digest in full, so the time taken says nothing about which one is near. Expiry follows the wall clock, so a

@@ -125,7 +125,7 @@ private let modernErrorStatus = [-32022: 400, -32020: 400, -32601: 404]
 /// Serves the read tools, and the calendar, reminder, note and contact writes when the scope file says so, on 127.0.0.1
 /// until SIGTERM or SIGINT, then stops any tool call still running. Every tool call is limited to the scope pinned
 /// here, at start. `stateDir` holds the write record and the count of recent writes, one for every kind of
-/// write; with all off it is not touched, but for reading the OAuth token store when `publicOrigin` is given.
+/// write; with all off it is not touched, but for the OAuth token and client stores when `publicOrigin` is given.
 func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String, publicOrigin: String? = nil) throws {
     let token = try readToken((tokenFile as NSString).expandingTildeInPath)
     let scope = try readScope((scopeFile as NSString).expandingTildeInPath)
@@ -249,6 +249,7 @@ final class HTTPServer {
     let note: String                     // appended to the instructions
     let reportsActivity: Bool            // started by the menu app, which reads the activity lines
     let oauth: OAuthResource?            // nil unless started with a public URL
+    let authorization: AuthorizationServer?   // with it, the authorization server
     private let queue = DispatchQueue(label: "iris.http")
     private var open = 0                 // connections, counted on `queue`
     private let slots = DispatchSemaphore(value: maxToolCalls)
@@ -260,6 +261,7 @@ final class HTTPServer {
         self.note = note
         self.reportsActivity = reportsActivity
         self.oauth = oauth
+        authorization = oauth.map { AuthorizationServer(origin: $0.origin, tokenStore: $0.store) }
     }
 
     /// Listening on 127.0.0.1 and nothing else, or an error that names the port. If the listener dies later,
@@ -368,10 +370,11 @@ final class HTTPServer {
         guard let headEnd, let head = parseHead(Array(buffer[..<headEnd.lowerBound])) else { return Reply(status: 400) }
         entry.httpMethod = label(head.method, among: httpMethods)
 
-        switch admit(head, &entry) {
+        let admission = admit(head, &entry)
+        switch admission {
         case .reply(let reply):
             return reply
-        case .body(let length):
+        case .body(let length), .oauthBody(_, let length):
             var body = Data(buffer[headEnd.upperBound...])
             while body.count < length {
                 switch receive(connection, atMost: length - body.count, by: deadline) {
@@ -380,6 +383,9 @@ final class HTTPServer {
                 case .timedOut: return Reply(status: 408)
                 }
             }
+            if case .oauthBody(let endpoint, _) = admission {
+                return answerOAuth(endpoint, Data(body.prefix(length)), head, &entry)
+            }
             return answer(Data(body.prefix(length)), head, &entry)
         }
     }
@@ -387,6 +393,7 @@ final class HTTPServer {
     enum Admission {
         case reply(Reply)
         case body(length: Int)
+        case oauthBody(OAuthEndpoint, length: Int)
     }
 
     /// What the gate makes of a parsed head: a reply now, or a body of this length to read.
@@ -405,16 +412,34 @@ final class HTTPServer {
                 + "done; try again shortly"))
         case .refuse(let status):
             guard let oauth else { return .reply(Reply(status: status)) }
-            let isMetadata = head.target.prefix(while: { $0 != "?" }) == metadataPath
+            let path = head.target.prefix(while: { $0 != "?" })
+            let isMetadata = path == metadataPath || path == authorizationMetadataPath
             return .reply(Reply(status: status, challenge: oauthChallenge(oauth.origin, presented: false),
                                 allow: isMetadata ? "GET" : "POST"))
         case .invalidToken:
             return .reply(Reply(status: 401, challenge: oauthChallenge(oauth?.origin ?? "", presented: true)))
         case .metadata:
             return .reply(json(200, resourceMetadata(oauth?.origin ?? "")))
+        case .authorizationMetadata:
+            return .reply(json(200, authorizationMetadata(oauth?.origin ?? "")))
+        case .oauth(let endpoint, let length):
+            return .oauthBody(endpoint, length: length)
         case .accept(let length):
             return .body(length: length)
         }
+    }
+
+    /// The authorization server's answer to a body the gate let through to /register or /token. The log gets the
+    /// endpoint and what was done, in fixed words, never what was sent or returned.
+    func answerOAuth(_ endpoint: OAuthEndpoint, _ body: Data, _ head: RequestHead, _ entry: inout LogEntry) -> Reply {
+        guard let authorization else { return Reply(status: 404) }
+        let answered = endpoint == .register ? authorization.register(body)
+            : authorization.token(body, authorization: head.values("authorization"))
+        entry.marks += [endpoint == .register ? "oauth-register" : "oauth-token"] + answered.marks
+        var reply = json(answered.status, answered.body)
+        reply.noStore = true
+        if let challenge = answered.challenge { reply.challenge = challenge }
+        return reply
     }
 
     private func answer(_ body: Data, _ head: RequestHead, _ entry: inout LogEntry) -> Reply {
@@ -540,9 +565,9 @@ private func decodedName(_ value: String) -> String? {
 }
 
 private let reasons = [
-    200: "OK", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+    200: "OK", 201: "Created", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
     405: "Method Not Allowed", 406: "Not Acceptable", 408: "Request Timeout", 413: "Content Too Large",
-    417: "Expectation Failed", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 503: "Service Unavailable",
+    415: "Unsupported Media Type", 417: "Expectation Failed", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 503: "Service Unavailable",
 ]
 
 struct Reply {
@@ -552,11 +577,13 @@ struct Reply {
     var holdsWriteTurn = false
     var challenge = "Bearer"             // the WWW-Authenticate of a 401
     var allow = "POST"                   // the Allow of a 405
+    var noStore = false                  // the authorization server's replies: Cache-Control: no-store
 
     var encoded: Data {
         var head = "HTTP/1.1 \(status) \(reasons[status] ?? "")\r\n"
         if body != nil { head += "Content-Type: application/json\r\n" }
         head += "Content-Length: \(body?.count ?? 0)\r\n"
+        if noStore { head += "Cache-Control: no-store\r\n" }
         if status == 401 { head += "WWW-Authenticate: \(challenge)\r\n" }
         if status == 405 { head += "Allow: \(allow)\r\n" }
         head += "Connection: close\r\n\r\n"
@@ -564,7 +591,8 @@ struct Reply {
     }
 }
 
-/// The server as an OAuth protected resource: its public origin, and the token store it reads on each request.
+/// The server as an OAuth protected resource: its public origin, and the token store it reads on each request and
+/// its authorization server changes.
 struct OAuthResource {
     let origin: String
     let store: String
@@ -576,7 +604,9 @@ struct LogEntry {
     var rpcMethod = "-"
     var tool = "-"
     /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, refusal-limit, times-failed,
-    /// refunded, refund-failed, record-failed; and token-store-failed, when the OAuth token store could not be read.
+    /// refunded, refund-failed, record-failed; token-store-failed, when the OAuth token store could not be read or
+    /// saved, and client-store-failed for the client store; and the authorization server's oauth-register,
+    /// oauth-token, client-registered, grant-issued, grant-refreshed and grant-revoked.
     var marks: [String] = []
 }
 
