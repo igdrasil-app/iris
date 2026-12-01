@@ -83,8 +83,13 @@ private func writableNote(_ offering: [Tool], _ scope: HTTPScope) -> String {
     }
     note += " Once the server has started, every response to a write tool call carries the budget, as a text part "
         + "after a tool result or as the error's data: JSON with writesLeft (the write calls this endpoint allows "
-        + "now), writesPerHour and writesResetAt (when all are free again, null when none is used). write_budget "
-        + "gives the same without using one. Check it before a bulk change, and leave room to undo it."
+        + "now), writesPerHour and writesResetAt (when all are free again, and at the refusal cap the later of that and the cap lifting; null when none is used and the cap is not reached). write_budget "
+        + "gives the same without using one. Check it before a bulk change, and leave room to undo it. At most "
+        + "\(writesPerHour) write calls that are not given back in any rolling hour: a write call uses one when it "
+        + "reached the app, or when its outcome is not known; one refused before any change (not found, out of scope, "
+        + "read only, a duplicate, invalid arguments) is given back, but those refusals are capped at "
+        + "\(refusalsPerHour) an hour, and at the cap no write is allowed until it lifts, which writesLeft 0 and "
+        + "writesResetAt show."
     // What cannot be changed here at all.
     var readOnly: [String] = []
     if !scope.writes { readOnly.append("calendar events") }
@@ -522,7 +527,8 @@ private struct LogEntry {
     var httpMethod = "-"
     var rpcMethod = "-"
     var tool = "-"
-    /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, times-failed, record-failed.
+    /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, refusal-limit, times-failed,
+    /// refunded, refund-failed, record-failed.
     var marks: [String] = []
 }
 

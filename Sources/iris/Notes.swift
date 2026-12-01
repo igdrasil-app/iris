@@ -655,17 +655,17 @@ struct NoteAdd: AsyncParsableCommand {
             let (found, missing) = pick([folder], from: folders, allowed: allowed, id: \.id, name: \.name)
             guard missing.isEmpty, let found, let target = found.first else { throw noSuchFolder(folder) }
             guard found.count == 1 else {
-                throw IrisError("\(found.count) folders are named \(folder); give the id of one, from `iris notes folders`")
+                throw IrisError.refusal("\(found.count) folders are named \(folder); give the id of one, from `iris notes folders`")
             }
             // Another kind of account (IMAP) names its folders and notes otherwise, and a note made there could not be
             // read back by its id.
             guard isNoteFolderId(target.id) else {
-                throw IrisError("notes can be added only to iCloud or On My Mac folders, and \(target.name) is in "
+                throw IrisError.refusal("notes can be added only to iCloud or On My Mac folders, and \(target.name) is in "
                     + "another kind of account; nothing was created")
             }
             // A folder deleted since it was listed answers as one that never was.
             guard let facts = try folderFacts(script, target.id) else { throw noSuchFolder(folder) }
-            if let refusal = addRefusal(target, facts, notShared: notShared) { throw IrisError(refusal) }
+            if let refusal = addRefusal(target, facts, notShared: notShared) { throw IrisError.refusal(refusal) }
             // From here on the note may exist: no error may invite creating it again.
             let id = try createNote(script, in: target.id, html: noteHTML(title: title, body: body), folder: target.name)
             return try readBack(id, in: target, scoped: allowed != nil) { try readNote($0, html: false, allowed: allowed) }
@@ -734,8 +734,8 @@ private func isNoteFolderId(_ id: String) -> Bool {
     id.wholeMatch(of: #/x-coredata://[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/ICFolder/p[0-9]+/#) != nil
 }
 
-private func noSuchFolder(_ token: String) -> IrisError {
-    IrisError("no folder named \(token); see `iris notes folders`")
+func noSuchFolder(_ token: String) -> IrisError {
+    IrisError.refusal("no folder named \(token); see `iris notes folders`")
 }
 
 /// The note's HTML as Notes writes it: one div per line, the title first; an empty line a div with a line break.
@@ -932,7 +932,7 @@ private func folderFacts(_ script: NSAppleScript, _ folderId: String) throws -> 
     let (result, error) = callHandler(script, "folderFacts", [folderId])
     if let error {
         if (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue == -1712 {
-            throw IrisError("Notes was slow to answer while Iris checked the folder, and nothing was made; try again "
+            throw IrisError.refusal("Notes was slow to answer while Iris checked the folder, and nothing was made; try again "
                 + "once Notes responds")
         }
         throw notesError(error)
@@ -995,7 +995,7 @@ private func notesError(_ error: NSDictionary) -> IrisError {
     let message = error[NSAppleScript.errorMessage] as? String ?? ""
     switch number {
     case -1743:
-        return IrisError("Iris may not control Notes; \(notesAutomationFix)")
+        return IrisError.refusal("Iris may not control Notes; \(notesAutomationFix)")
     case -1712:
         return IrisError("Notes did not answer in time; if a permission dialog was open, answer it and run this again")
     default:

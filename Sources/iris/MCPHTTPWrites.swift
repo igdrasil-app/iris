@@ -5,8 +5,9 @@ import Foundation
 // "noteWrites": true, and the contact writes, only when it says "contactWrites": true; and the guards around them all: delete_event reaches one occurrence at most, delete_reminder
 // never a repeating reminder but a finished one (its command carries --not-repeating), one write of any kind runs at
 // a time, at most `writesPerHour` write calls of every kind together reach their command in any rolling hour,
-// counted across restarts, and every write that reached its command is recorded. The scope itself is enforced by
-// the commands.
+// counted across restarts, a call the command refuses before any change given back but counted toward
+// `refusalsPerHour`, and every write that reached its command is recorded. The scope itself is enforced by the
+// commands.
 
 let httpWriteToolNames = ["add_event", "update_event", "delete_event"]
 let httpReminderWriteToolNames = ["add_reminder", "update_reminder", "complete_reminder", "delete_reminder"]
@@ -30,11 +31,37 @@ func zonedISO(_ date: Date) -> String {
 /// the server from the guard's count. Not in `tools`, so never offered over stdio.
 let writeBudgetTool = Tool(
     name: "write_budget",
-    description: "How many write calls this endpoint allows now, out of writesPerHour in any rolling hour, every write this endpoint offers counted together; and when all are free again. Check before a bulk change, and leave room to undo it.",
+    description: "How many write calls this endpoint allows now, out of writesPerHour in any rolling hour, every write this endpoint offers counted together; and when all are free again. A call counts when it reached Calendar, Reminders, Notes or Contacts, or ended with an outcome not known; one refused before any change is given back, but such refusals are capped at \(refusalsPerHour) an hour, and at the cap no write is allowed until it lifts: writesLeft is then 0 and writesResetAt when it lifts. Check before a bulk change, and leave room to undo it.",
     command: [], scope: nil, parameters: [])
 
 let writesPerHour = 20
+/// Write calls refused before any change, not counted toward `writesPerHour`, allowed in any rolling hour; past
+/// it every write call is refused, so a model looping on bad arguments still meets a limit.
+let refusalsPerHour = 60
 let writeWindow = 3600.0                     // seconds
+
+/// Set by the HTTP server on a write tool's process, to a nonce of that call's own: a command that refuses before
+/// any change (an `IrisError` marked unchanged) then prints `unchangedLine` on stderr. The nonce keeps text a caller
+/// put in an error message from passing for the line.
+let unchangedMarkVariable = "IRIS_MARK_UNCHANGED"
+
+func unchangedLine(_ nonce: String) -> String {
+    "@unchanged " + nonce
+}
+
+/// A command's stderr without the line `unchangedLine(nonce)`, and whether it held one; as it is without a nonce.
+func takingUnchangedMark(_ errors: String, nonce: String?) -> (text: String, marked: Bool) {
+    guard let nonce else { return (errors, false) }
+    let lines = errors.split(separator: "\n", omittingEmptySubsequences: false)
+    let kept = lines.filter { $0 != unchangedLine(nonce) }
+    return (kept.joined(separator: "\n"), kept.count < lines.count)
+}
+
+/// Whether a write's process ended having changed nothing: it exited with a usage error (64, given before anything
+/// is looked up) or with the marker. Never one ended by a signal: it may have been stopped after a change.
+func endedUnchanged(_ reason: Process.TerminationReason, _ status: Int32, marked: Bool) -> Bool {
+    reason == .exit && status != 0 && (status == 64 || marked)
+}
 let defaultStateDir = "~/Library/Application Support/Iris"
 private let recordCap = 4 * 1024 * 1024      // bytes; past this the record keeps its newest half
 private let timesFileLimit = 65536           // bytes; a larger times file is not ours, and counts as unreadable
@@ -108,12 +135,19 @@ struct WriteBudget: Equatable {
 }
 
 /// The budget the counted writes `times`, on the monotonic clock read as `now`, leave. A monotonic moment
-/// becomes wall time as `wallNow` plus its distance from `now`, rounded up to a whole second.
-func writeBudget(_ times: [Double], now: Double, wallNow: Date, window: Double = writeWindow,
+/// becomes wall time as `wallNow` plus its distance from `now`, rounded up to a whole second. While the refused
+/// calls `refused` are at `refusalsPerHour`, no write is allowed: none left, and the reset is the later of the cap
+/// lifting and all counted writes being free again, so it is never early.
+func writeBudget(_ times: [Double], refused: [Double] = [], now: Double, wallNow: Date, window: Double = writeWindow,
                  limit: Int = writesPerHour) -> WriteBudget {
     let recent = times.filter { $0 > now - window }
+    let allFree = recent.max().map { $0 + window - now }
+    if let wait = secondsUntilNextWrite(refused, now: now, window: window, limit: refusalsPerHour) {
+        return WriteBudget(left: 0, perHour: limit,
+                           resetAt: wholeSecondUp(wallNow.addingTimeInterval(max(wait, allFree ?? 0))))
+    }
     return WriteBudget(left: max(0, limit - recent.count), perHour: limit,
-                       resetAt: recent.max().map { wholeSecondUp(wallNow.addingTimeInterval($0 + window - now)) })
+                       resetAt: allFree.map { wholeSecondUp(wallNow.addingTimeInterval($0)) })
 }
 
 /// A JSON-RPC response to a write call with the budget as its error's data, when it is an error without data
@@ -176,6 +210,9 @@ final class WriteGuard {
     private var times: [Double] = []
     private var seeded = false               // under `count`: until then there is no budget to tell
     private let count = NSLock()
+    /// The write calls given back as refused, oldest first, on `monotonicNow`; held only in memory, so a restart
+    /// clears them. Changed holding `turn` and `count`; read holding either.
+    private var refusals: [Double] = []
     /// What the writes change, as the refusals name it: "calendar", "reminder", "note", or several, as in
     /// "calendar, reminder or note" (`writeNoun`).
     let noun: String
@@ -240,7 +277,7 @@ final class WriteGuard {
 
     /// The write calls allowed now, and when all are free again; nil until `seed`.
     func budget() -> WriteBudget? {
-        count.withLock { seeded ? writeBudget(times, now: monotonicNow(), wallNow: Date()) : nil }
+        count.withLock { seeded ? writeBudget(times, refused: refusals, now: monotonicNow(), wallNow: Date()) : nil }
     }
 
     private func write(_ tool: Tool, _ arguments: [String: Any], _ run: () throws -> ToolCall,
@@ -261,9 +298,19 @@ final class WriteGuard {
                 + "reached, so nothing was changed. The next write call is possible in about \(minutes) "
                 + "minute\(minutes == 1 ? "" : "s"), at \(at).", isError: true)
         }
-        // Counted and saved before the command runs, so a crash cannot forget it. A call the command refuses
-        // counts too: a model looping on bad arguments meets the limit as well.
-        // Counted in `times` only once saved, so write_budget never tells a count that is then taken back.
+        count.withLock { refusals.removeAll { $0 <= now - writeWindow } }
+        if let wait = secondsUntilNextWrite(refusals, now: now, limit: refusalsPerHour) {
+            let minutes = wholeMinutes(wait)
+            let at = zonedISO(wholeSecondUp(Date().addingTimeInterval(wait)))
+            marks.append("refusal-limit")
+            return toolResult("Too many refused write calls this hour: \(refusalsPerHour) \(noun) write calls through "
+                + "this endpoint were refused, so this one was not made and nothing was changed. The next write call is "
+                + "possible in about \(minutes) minute\(minutes == 1 ? "" : "s"), at \(at).", isError: true)
+        }
+        // Counted and saved before the command runs, so a crash cannot forget it; given back once the command says
+        // it changed nothing (`giveBack`).
+        // Counted in `times` only once saved, so write_budget never tells a count that is not saved; it can tell one
+        // that is then given back.
         do {
             try saveTimes(times + [now])
             count.withLock { times.append(now) }
@@ -275,7 +322,17 @@ final class WriteGuard {
         }
 
         // A write stopped before it finished already says so (`runTool`), and is recorded as it says.
-        let call = try run()
+        let call: ToolCall
+        do {
+            call = try run()
+        } catch {
+            // Thrown only before a process is launched (the server stopping, no binary): the caller's call was not
+            // refused, so it is given back without counting toward the refusal cap.
+            giveBack(now, refused: false, marks: &marks)
+            throw error
+        }
+        // Not started: arguments that make no command line, as a usage error is.
+        if !call.started || call.unchanged { giveBack(now, refused: true, marks: &marks) }
         guard call.started else { return call.result }
         do {
             try record(tool.name, call.result)
@@ -283,6 +340,27 @@ final class WriteGuard {
             marks.append("record-failed")
         }
         return call.result
+    }
+
+    /// Takes back the count of the write call made at `at`, which changed nothing, and with `refused` counts it
+    /// toward the refusal cap.
+    /// Saved first, as a count is: one that cannot be saved stays counted, and is not counted as refused.
+    /// Called holding `turn`, so the call's time is still the last of `times`.
+    private func giveBack(_ at: Double, refused: Bool, marks: inout [String]) {
+        guard times.last == at else { return }
+        let kept = Array(times.dropLast())
+        do {
+            try saveTimes(kept)
+        } catch {
+            marks.append("refund-failed")
+            return
+        }
+        count.withLock {
+            times = kept
+            // The cap counts from when the refusal came back, not from when the call began.
+            if refused { refusals.append(monotonicNow()) }
+        }
+        marks.append("refunded")
     }
 
     /// The times file's text; "" when there is none, nil when it exists but cannot be read or is not this user's.

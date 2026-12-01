@@ -110,9 +110,9 @@ struct MCP: ParsableCommand {
 
             Then add_contact and append_contact are offered too: a contact is added in the default account, or emails, phone numbers and postal addresses are added to one, after those it has. append_contact refuses, with nothing written, a value the contact already has or one given twice, and a person whose cards in several accounts are linked (a change would reach every card); Contacts itself refuses a contact that has a note, with nothing written. They pass the same guards, in the same count and record. Nothing in Contacts is replaced, removed or deleted, over HTTP or anywhere.
 
-            One write at a time, calendar, reminder, note and contact writes alike; reads go on meanwhile. At most 20 write calls, every kind counted together, reach their command in any rolling hour, one the command refuses included; past that a call is refused and says in how many minutes, and at what time (ISO 8601), the next is possible. The budget, {"writesLeft", "writesPerHour", "writesResetAt"}, the write calls allowed now and when all are free again (null when none is counted, never early), comes with every response to a write tool call once the server has started: as a text part after a tool result, refused or not, or as the error's data. The tool write_budget, offered with any write tool, gives the same without being counted, and an error while the server is starting; it is answered by the server, not a command, and not offered over stdio. delete_event with span future is refused: a whole series is deleted on the Mac. add_event with repeat still creates a whole series in one call; changing a whole series with update_event and span future needs "sharedEvents": true.
+            One write at a time, calendar, reminder, note and contact writes alike; reads go on meanwhile. At most 20 write calls that are not given back, every kind counted together, reach their command in any rolling hour; past that a call is refused and says in how many minutes, and at what time (ISO 8601), the next is possible. A call counts once it reached Calendar, Reminders, Notes or Contacts, or when its outcome is not known (an error after the change was sent, stopped at 60 seconds, or cut short). One the command refuses before any change is given back: invalid arguments, not found or out of scope, a read-only calendar or list, an event with other people on it, a repeating event or reminder it will not change, a folder it will not add to, a duplicate or linked contact. So is a call the server could not start (it is stopping). Those refusals are capped at 60 in any rolling hour: at the cap no write is allowed until it lifts, a write call is refused, uncounted, and says when the next is possible, and the budget says writesLeft 0, with writesResetAt when the cap lifts. The cap is kept in memory only, so restarting the server resets it. The budget, {"writesLeft", "writesPerHour", "writesResetAt"}, the write calls allowed now and when all are free again (null when none is counted, never early), comes with every response to a write tool call once the server has started: as a text part after a tool result, refused or not, or as the error's data. The tool write_budget, offered with any write tool, gives the same without being counted, and an error while the server is starting; it is answered by the server, not a command, and not offered over stdio. delete_event with span future is refused: a whole series is deleted on the Mac. add_event with repeat still creates a whole series in one call; changing a whole series with update_event and span future needs "sharedEvents": true.
 
-            Two files in --state-dir, by default ~/Library/Application Support/Iris, mode 600 with no access control list. The folder is created owner-only when missing; one that exists must be yours, writable by no one else and without an access control list that lets others in, or the server does not start. One server with any writes on uses a folder at a time; a second one on the same folder does not start. http-write-times holds the times of the write calls counted in the last hour, saved before each one runs, so the limit holds across a restart; a write whose count cannot be saved is refused. The times are kept on a clock that setting the date does not move; after a restart of the Mac, those saved count as just made. A missing file counts as no writes; one that cannot be read, as a full hour. http-writes.log records each write that reached its command: time, tool, whether it failed, and the text iris returned, for a success the event, reminder, note or contact as it now is, so a wrong change can be undone by hand. It holds calendar, reminder, note and contact content, unlike the request log. When it passes 4 MB it is trimmed to its newest lines; the newest entry is always kept whole. When a write's outcome is not known (stopped at 60 seconds, or cut short), the caller is told to check with events, reminders, notes or contacts before repeating it, and that is recorded too. The request log on stderr marks what the guards did, never what was written: write-busy, span-refused, write-limit, times-failed, record-failed.
+            Two files in --state-dir, by default ~/Library/Application Support/Iris, mode 600 with no access control list. The folder is created owner-only when missing; one that exists must be yours, writable by no one else and without an access control list that lets others in, or the server does not start. One server with any writes on uses a folder at a time; a second one on the same folder does not start. http-write-times holds the times of the write calls counted in the last hour, saved before each one runs, so the limit holds across a restart, and saved again without it when the command refused it; a write whose count cannot be saved is refused, and one whose count cannot be given back stays counted. The times are kept on a clock that setting the date does not move; after a restart of the Mac, those saved count as just made. A missing file counts as no writes; one that cannot be read, as a full hour. http-writes.log records each write that reached its command: time, tool, whether it failed, and the text iris returned, for a success the event, reminder, note or contact as it now is, so a wrong change can be undone by hand. It holds calendar, reminder, note and contact content, unlike the request log. When it passes 4 MB it is trimmed to its newest lines; the newest entry is always kept whole. When a write's outcome is not known (stopped at 60 seconds, or cut short), the caller is told to check with events, reminders, notes or contacts before repeating it, and that is recorded too. The request log on stderr marks what the guards did, never what was written: write-busy, span-refused, write-limit, refusal-limit, times-failed, refunded, refund-failed, record-failed.
 
             Who can call it: a web page in your browser is stopped by the token, and by the refusal of every request that carries an Origin header. Another user of this Mac, and anything that arrives through your own proxy, is stopped by the token. A process running as you on this Mac is not stopped: it can read the token file, or run iris itself.
 
@@ -199,10 +199,12 @@ struct RPCError: Error {
     let message: String
 }
 
-/// What a tool call came to: its result, and whether its command started.
+/// What a tool call came to: its result, whether its command started, and whether the command said it changed
+/// nothing (`endedUnchanged`), which only a write over HTTP is asked to say.
 struct ToolCall {
     var result: [String: Any]
     var started = false
+    var unchanged = false
 }
 
 /// Stands around a tool call that passed the unknown-tool and arguments checks: it may answer without
@@ -343,12 +345,13 @@ private func call(_ params: [String: Any], _ offering: [Tool], _ guarded: ToolCa
     guard let arguments = arguments as? [String: Any] else {
         throw RPCError(code: -32602, message: "arguments must be an object")
     }
-    let run = { try runTool(tool, arguments) }
+    // Only a guard, the HTTP server's, counts writes, so only it asks a write to say it changed nothing.
+    let run = { try runTool(tool, arguments, marking: guarded != nil && isHTTPWrite(tool.name)) }
     guard let guarded else { return try run().result }
     return try guarded(tool, arguments, run)
 }
 
-private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCall {
+private func runTool(_ tool: Tool, _ arguments: [String: Any], marking: Bool) throws -> ToolCall {
     let name = tool.name
     // write_budget has none and is answered by the HTTP server; never launch the binary with no command.
     guard !tool.command.isEmpty else { throw RPCError(code: -32603, message: "\(name) is not a command") }
@@ -366,6 +369,11 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = argv
+    // The whole environment, IRIS_RESPONSIBLE included; the marker's nonce is this call's, never one inherited.
+    let nonce = marking ? UUID().uuidString : nil
+    var environment = ProcessInfo.processInfo.environment
+    environment[unchangedMarkVariable] = nonce
+    process.environment = environment
     process.standardInput = FileHandle.nullDevice
     let output = Pipe()
     let errors = Pipe()
@@ -407,7 +415,7 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
             isError: true), started: true)
     }
     let out = String(decoding: finished.output, as: UTF8.self)
-    let err = String(decoding: finished.errors, as: UTF8.self)
+    let (err, marked) = takingUnchangedMark(String(decoding: finished.errors, as: UTF8.self), nonce: nonce)
 
     if process.terminationStatus == 0 {
         return ToolCall(result: toolResult(out.trimmingCharacters(in: .whitespacesAndNewlines)), started: true)
@@ -420,7 +428,8 @@ private func runTool(_ tool: Tool, _ arguments: [String: Any]) throws -> ToolCal
     // ArgumentParser follows a validation message with usage lines; those describe flags, not tool parameters.
     let message = err.split(separator: "\n").prefix { !$0.hasPrefix("Usage:") }.joined(separator: "\n")
     return ToolCall(result: toolResult(message.trimmingCharacters(in: .whitespacesAndNewlines), isError: true),
-                    started: true)
+                    started: true, unchanged: endedUnchanged(process.terminationReason, process.terminationStatus,
+                                                             marked: marked))
 }
 
 /// What to check before repeating a write whose outcome is not known, with the read tool for what it changes.

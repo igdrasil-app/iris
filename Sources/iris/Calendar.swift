@@ -419,14 +419,25 @@ func minutesBefore(_ alarm: EKAlarm, start: Date?) -> Int? {
 
 struct IrisError: Error, CustomStringConvertible {
     let description: String
-    init(_ description: String) { self.description = description }
+    /// A write's refusal before any change reached Calendar, Reminders, Notes or Contacts: over HTTP it is not
+    /// counted toward the hourly limit (`unchangedMarkVariable`).
+    let unchanged: Bool
+    init(_ description: String, unchanged: Bool = false) {
+        self.description = description
+        self.unchanged = unchanged
+    }
+
+    /// A write's refusal before any change.
+    static func refusal(_ description: String) -> IrisError {
+        IrisError(description, unchanged: true)
+    }
 }
 
 func grantedStore() async throws -> EKEventStore {
     let store = EKEventStore()
     guard try await store.requestFullAccessToEvents() else {
         let fix = EKEventStore.authorizationStatus(for: .event) == .writeOnly ? "give Iris Full Access" : "allow Iris"
-        throw IrisError("calendar access denied; \(fix) under System Settings › Privacy & Security › Calendars")
+        throw IrisError.refusal("calendar access denied; \(fix) under System Settings › Privacy & Security › Calendars")
     }
     return store
 }
@@ -437,7 +448,7 @@ func grantedStore() async throws -> EKEventStore {
 func resolveCalendars(_ tokens: [String], among calendars: [EKCalendar], allowed: Set<String>?) throws -> [EKCalendar]? {
     let (found, missing) = pick(tokens, from: calendars, allowed: allowed, id: \.calendarIdentifier, name: \.title)
     guard missing.isEmpty else {
-        throw IrisError("no calendar named \(missing.joined(separator: ", ")); see `iris calendar calendars`")
+        throw IrisError.refusal("no calendar named \(missing.joined(separator: ", ")); see `iris calendar calendars`")
     }
     return found
 }
