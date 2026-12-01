@@ -80,6 +80,9 @@ final class RemoteTests: XCTestCase {
                        ["8765", "/tmp/a b/scope file.json"])
         XCTAssertEqual(options(["mcp", "--http", "--scope-file=/tmp/a b/c"]), ["8765", "/tmp/a b/c"])
         XCTAssertEqual(options(["mcp", "--http", "--scope-file", "~/s"]), ["8765", ("~/s" as NSString).expandingTildeInPath])
+        // Read in the app's environment, not the server's: the switch's server with a public URL is still known.
+        XCTAssertEqual(options(["mcp", "--http", "--port", "8770", "--public-url", "https://mac.example.ts.net"]),
+                       ["8770", defaultScope])
         XCTAssertNil(options(["mcp"]))
         XCTAssertNil(options(["calendar", "events"]))
         XCTAssertNil(options(["remote", "status"]))

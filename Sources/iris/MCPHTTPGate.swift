@@ -61,23 +61,47 @@ private func isTokenCharacter(_ byte: UInt8) -> Bool {
 enum Gate: Equatable {
     case refuse(status: Int)
     case accept(bodyLength: Int)
+    case metadata              // the protected-resource metadata document, OAuth on
+    case invalidToken          // 401 once the token store said no: the one 401 that says error="invalid_token"
 }
 
 /// Every parsed request passes this before its body is read, in this order: the token, Origin, path,
 /// method, Accept, Expect, and the body's framing. Without the right token the answer is 401 whatever else is
-/// wrong. The honest exception: a head `parseHead` refuses is answered 400 before its token is seen.
-func gate(_ head: RequestHead, token: String) -> Gate {
-    guard authorized(head, token: token) else { return .refuse(status: 401) }
-    guard head.values("origin").allSatisfy(allowedOrigins.contains) else { return .refuse(status: 403) }
-    guard head.target.prefix(while: { $0 != "?" }) == "/mcp" else { return .refuse(status: 404) }
-    guard head.method == "POST" else { return .refuse(status: 405) }
-
-    let accept = head.values("accept")
-    if !accept.isEmpty && !["application/json", "application/*", "*/*"].contains(where: accept.joined(separator: ",").contains) {
-        return .refuse(status: 406)
+/// wrong. The honest exceptions: a head `parseHead` refuses is answered 400 before its token is seen, and with
+/// OAuth on (`accessToken` given: whether a bearer token, not the static one, is a valid access token; it throws
+/// when the token store cannot be read, answered 503) the metadata path is answered without one, to a GET with no
+/// Origin and no body only.
+func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> Bool)? = nil) -> Gate {
+    let path = head.target.prefix(while: { $0 != "?" })
+    if accessToken != nil && path == metadataPath {
+        guard head.values("origin").isEmpty else { return .refuse(status: 403) }
+        guard head.method == "GET" else { return .refuse(status: 405) }
+        if let refusal = acceptAndExpect(head) { return refusal }
+        let lengths = head.values("content-length")
+        guard head.values("transfer-encoding").isEmpty, lengths.allSatisfy({ $0 == "0" }), lengths.count <= 1 else {
+            return .refuse(status: 400)
+        }
+        return .metadata
     }
-    // A client that sent Expect waits for 100 Continue before its body, and none is ever sent.
-    guard head.values("expect").isEmpty else { return .refuse(status: 417) }
+    guard let given = bearerToken(head) else { return .refuse(status: 401) }
+    if !sameSecret(given, token) {
+        // The store is read only for a POST the checks below would let through, so neither junk nor a browser ever
+        // causes a read. Another method on /mcp (a client opening its event stream with GET, or ending with DELETE)
+        // gets the 405 the token gets, so a client keeps a token that may be good; the rest 401, as before.
+        guard let accessToken, head.values("origin").allSatisfy(allowedOrigins.contains), path == "/mcp" else {
+            return .refuse(status: 401)
+        }
+        guard head.method == "POST" else { return .refuse(status: 405) }
+        do {
+            guard try accessToken(given) else { return .invalidToken }
+        } catch {
+            return .refuse(status: 503)
+        }
+    }
+    guard head.values("origin").allSatisfy(allowedOrigins.contains) else { return .refuse(status: 403) }
+    guard path == "/mcp" else { return .refuse(status: 404) }
+    guard head.method == "POST" else { return .refuse(status: 405) }
+    if let refusal = acceptAndExpect(head) { return refusal }
 
     // One Content-Length of ASCII digits and no Transfer-Encoding: a body framed two ways is refused.
     let lengths = head.values("content-length")
@@ -92,12 +116,23 @@ func gate(_ head: RequestHead, token: String) -> Gate {
     return .accept(bodyLength: length)
 }
 
-private func authorized(_ head: RequestHead, token: String) -> Bool {
+private func acceptAndExpect(_ head: RequestHead) -> Gate? {
+    let accept = head.values("accept")
+    if !accept.isEmpty && !["application/json", "application/*", "*/*"].contains(where: accept.joined(separator: ",").contains) {
+        return .refuse(status: 406)
+    }
+    // A client that sent Expect waits for 100 Continue before its body, and none is ever sent.
+    guard head.values("expect").isEmpty else { return .refuse(status: 417) }
+    return nil
+}
+
+/// The credential of the one Authorization header, when its scheme is Bearer.
+func bearerToken(_ head: RequestHead) -> String? {
     let values = head.values("authorization")
-    guard values.count == 1 else { return false }
+    guard values.count == 1 else { return nil }
     let parts = values[0].split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
-    guard parts.count == 2, parts[0].lowercased() == "bearer" else { return false }
-    return sameSecret(String(parts[1]), token)
+    guard parts.count == 2, parts[0].lowercased() == "bearer" else { return nil }
+    return String(parts[1])
 }
 
 /// Compared as SHA-256 digests, every byte without stopping early, so the time taken says nothing about the token.

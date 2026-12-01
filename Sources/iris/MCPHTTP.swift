@@ -125,11 +125,12 @@ private let modernErrorStatus = [-32022: 400, -32020: 400, -32601: 404]
 /// Serves the read tools, and the calendar, reminder, note and contact writes when the scope file says so, on 127.0.0.1
 /// until SIGTERM or SIGINT, then stops any tool call still running. Every tool call is limited to the scope pinned
 /// here, at start. `stateDir` holds the write record and the count of recent writes, one for every kind of
-/// write; with all off it is not touched.
-func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String) throws {
+/// write; with all off it is not touched, but for reading the OAuth token store when `publicOrigin` is given.
+func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String, publicOrigin: String? = nil) throws {
     let token = try readToken((tokenFile as NSString).expandingTildeInPath)
     let scope = try readScope((scopeFile as NSString).expandingTildeInPath)
     let offering = try httpOffering(scope)
+    if publicOrigin != nil { try checkStateFolder(stateDir) }
     // Any write offered is guarded, whichever kind.
     let writes = offering.contains(where: { isHTTPWrite($0.name) })
         ? try WriteGuard(stateDir: stateDir, noun: writeNoun(scope)) : nil
@@ -146,7 +147,8 @@ func serveHTTP(port: Int, tokenFile: String, scopeFile: String, stateDir: String
 
     let server = HTTPServer(token: token, offering: offering, writes: writes,
                             note: writes == nil ? readOnlyNote(offering) : writableNote(offering, scope),
-                            reportsActivity: ProcessInfo.processInfo.environment[reportActivityVariable] == "1")
+                            reportsActivity: ProcessInfo.processInfo.environment[reportActivityVariable] == "1",
+                            oauth: publicOrigin.map { OAuthResource(origin: $0, store: (stateDir as NSString).expandingTildeInPath + "/" + tokenStoreName) })
     // Requests arrive as soon as the listener is up; a write waits until the count is read back. The turn
     // is always given back: a semaphore freed while taken stops the process.
     writes?.turn.wait()
@@ -208,7 +210,9 @@ func readToken(_ path: String) throws -> String {
 /// A file of at most `limit` bytes that must be a regular file of this user's that no one else may read.
 /// `noun` and `recipe` say in the errors what the file is and how to make one. A link is followed unless
 /// `followLinks` is false, when it is refused.
-func readPrivateFile(_ path: String, noun: String, recipe: String, limit: Int, followLinks: Bool = true) throws -> Data {
+/// `oneName`: a file with more than one link is refused too.
+func readPrivateFile(_ path: String, noun: String, recipe: String, limit: Int, followLinks: Bool = true,
+                     oneName: Bool = false) throws -> Data {
     // Non-blocking, so a FIFO without a writer cannot hold the open; the check below refuses it.
     let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followLinks ? 0 : O_NOFOLLOW))
     guard descriptor >= 0 else {
@@ -224,6 +228,7 @@ func readPrivateFile(_ path: String, noun: String, recipe: String, limit: Int, f
     guard info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
         throw IrisError("\(path) must be yours and readable by you only: chmod 600 \"\(path)\"")
     }
+    if oneName && info.st_nlink != 1 { throw IrisError("\(path) has another name (a hard link); remove that one") }
     // An extended ACL can let others read a file whatever its mode. No ACL is nil with ENOENT.
     errno = 0
     if let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) {
@@ -237,22 +242,24 @@ func readPrivateFile(_ path: String, noun: String, recipe: String, limit: Int, f
     return try file.readToEnd() ?? Data()
 }
 
-private final class HTTPServer {
+final class HTTPServer {
     let token: String
     let offering: [Tool]
     let writes: WriteGuard?              // nil when writes are off
     let note: String                     // appended to the instructions
     let reportsActivity: Bool            // started by the menu app, which reads the activity lines
+    let oauth: OAuthResource?            // nil unless started with a public URL
     private let queue = DispatchQueue(label: "iris.http")
     private var open = 0                 // connections, counted on `queue`
     private let slots = DispatchSemaphore(value: maxToolCalls)
 
-    init(token: String, offering: [Tool], writes: WriteGuard?, note: String, reportsActivity: Bool) {
+    init(token: String, offering: [Tool], writes: WriteGuard?, note: String, reportsActivity: Bool, oauth: OAuthResource?) {
         self.token = token
         self.offering = offering
         self.writes = writes
         self.note = note
         self.reportsActivity = reportsActivity
+        self.oauth = oauth
     }
 
     /// Listening on 127.0.0.1 and nothing else, or an error that names the port. If the listener dies later,
@@ -357,14 +364,14 @@ private final class HTTPServer {
             }
         }
         // Until the head is whole and parsed its token cannot be seen, so the refusals above and this
-        // 400 are the only answers given without one.
+        // 400 are the only answers given without one, but for the metadata with OAuth on (`gate`).
         guard let headEnd, let head = parseHead(Array(buffer[..<headEnd.lowerBound])) else { return Reply(status: 400) }
         entry.httpMethod = label(head.method, among: httpMethods)
 
-        switch gate(head, token: token) {
-        case .refuse(let status):
-            return Reply(status: status)
-        case .accept(let length):
+        switch admit(head, &entry) {
+        case .reply(let reply):
+            return reply
+        case .body(let length):
             var body = Data(buffer[headEnd.upperBound...])
             while body.count < length {
                 switch receive(connection, atMost: length - body.count, by: deadline) {
@@ -374,6 +381,39 @@ private final class HTTPServer {
                 }
             }
             return answer(Data(body.prefix(length)), head, &entry)
+        }
+    }
+
+    enum Admission {
+        case reply(Reply)
+        case body(length: Int)
+    }
+
+    /// What the gate makes of a parsed head: a reply now, or a body of this length to read.
+    func admit(_ head: RequestHead, _ entry: inout LogEntry) -> Admission {
+        let accessToken = oauth.map { oauth in
+            { (given: String) throws -> Bool in
+                acceptsAccessToken(given, grants: try readTokenStore(oauth.store), resource: protectedResource(oauth.origin))
+            }
+        }
+        switch gate(head, token: token, accessToken: accessToken) {
+        case .refuse(status: 503):
+            // The gate's one 503: the token store could not be read. Not a 401, so a client keeps a token that
+            // may well be good.
+            entry.marks.append("token-store-failed")
+            return .reply(failure(503, id: NSNull(), -32603, "the server could not read its sign-ins, and nothing was "
+                + "done; try again shortly"))
+        case .refuse(let status):
+            guard let oauth else { return .reply(Reply(status: status)) }
+            let isMetadata = head.target.prefix(while: { $0 != "?" }) == metadataPath
+            return .reply(Reply(status: status, challenge: oauthChallenge(oauth.origin, presented: false),
+                                allow: isMetadata ? "GET" : "POST"))
+        case .invalidToken:
+            return .reply(Reply(status: 401, challenge: oauthChallenge(oauth?.origin ?? "", presented: true)))
+        case .metadata:
+            return .reply(json(200, resourceMetadata(oauth?.origin ?? "")))
+        case .accept(let length):
+            return .body(length: length)
         }
     }
 
@@ -505,30 +545,38 @@ private let reasons = [
     417: "Expectation Failed", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 503: "Service Unavailable",
 ]
 
-private struct Reply {
+struct Reply {
     var status: Int
     var body: Data? = nil
     var holdsSlot = false
     var holdsWriteTurn = false
+    var challenge = "Bearer"             // the WWW-Authenticate of a 401
+    var allow = "POST"                   // the Allow of a 405
 
     var encoded: Data {
         var head = "HTTP/1.1 \(status) \(reasons[status] ?? "")\r\n"
         if body != nil { head += "Content-Type: application/json\r\n" }
         head += "Content-Length: \(body?.count ?? 0)\r\n"
-        if status == 401 { head += "WWW-Authenticate: Bearer\r\n" }
-        if status == 405 { head += "Allow: POST\r\n" }
+        if status == 401 { head += "WWW-Authenticate: \(challenge)\r\n" }
+        if status == 405 { head += "Allow: \(allow)\r\n" }
         head += "Connection: close\r\n\r\n"
         return Data(head.utf8) + (body ?? Data())
     }
 }
 
+/// The server as an OAuth protected resource: its public origin, and the token store it reads on each request.
+struct OAuthResource {
+    let origin: String
+    let store: String
+}
+
 /// What the request log says about one request. Never arguments, results, the token or the query.
-private struct LogEntry {
+struct LogEntry {
     var httpMethod = "-"
     var rpcMethod = "-"
     var tool = "-"
     /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, refusal-limit, times-failed,
-    /// refunded, refund-failed, record-failed.
+    /// refunded, refund-failed, record-failed; and token-store-failed, when the OAuth token store could not be read.
     var marks: [String] = []
 }
 

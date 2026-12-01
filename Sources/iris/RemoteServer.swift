@@ -7,6 +7,7 @@ import Foundation
 enum RemoteAccessKey {
     static let on = "remoteAccessOn"
     static let port = "remoteAccessPort"
+    static let publicURL = "remoteAccessPublicURL"   // empty or unset: OAuth off
     static let childPid = "remoteAccessChildPid"
     static let childStarted = "remoteAccessChildStarted"
 }
@@ -248,7 +249,9 @@ final class RemoteServer {
     private func launch() {
         let port = self.port
         let inbox = self.inbox
+        let publicURL: String?
         do {
+            publicURL = try publicURLSetting(defaults.object(forKey: RemoteAccessKey.publicURL))
             try createIfMissing(expanded(tokenFile ?? defaultTokenFile), Data((newToken() + "\n").utf8))
             try createIfMissing(expanded(scopeFile ?? defaultScopeFile), Data((sharesNothing + "\n").utf8))
         } catch {
@@ -260,6 +263,8 @@ final class RemoteServer {
         process.arguments = ["mcp", "--http", "--port", String(port)]
             + (tokenFile.map { ["--token-file", $0] } ?? []) + (scopeFile.map { ["--scope-file", $0] } ?? [])
             + (stateDir.map { ["--state-dir", $0] } ?? [])
+            // Passed as set: one the server refuses stops its start, and the menu shows why.
+            + (publicURL.map { ["--public-url", $0] } ?? [])
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         var environment = ProcessInfo.processInfo.environment
         environment["IRIS_MENU_BAR"] = nil
