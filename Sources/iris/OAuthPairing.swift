@@ -86,11 +86,14 @@ func openPairingWindow(_ path: String, now: Date = Date()) throws -> (code: Stri
     return (code, expiresAt)
 }
 
-/// Closes the window; whether one was open.
+/// Closes the window; whether one was open. With `only`, a code's digest, only the window of that code: another,
+/// opened since, is left as it is.
 @discardableResult
-func closePairingWindow(_ path: String, now: Date = Date()) throws -> Bool {
+func closePairingWindow(_ path: String, only digest: String? = nil, now: Date = Date()) throws -> Bool {
     try withScopeLock(path) {
-        let open = (try? readPairingWindow(path))?.isOpen(at: Int(now.timeIntervalSince1970)) == true
+        let window = try? readPairingWindow(path)
+        if let digest, window.map({ !sameDigest($0.sha256, digest) }) ?? true { return false }
+        let open = window?.isOpen(at: Int(now.timeIntervalSince1970)) == true
         try removePairingFile(path)
         return open
     }
@@ -154,7 +157,7 @@ struct RemoteConnect: ParsableCommand {
         commandName: "connect",
         abstract: "Open a 10-minute window in which one assistant can sign in to iris mcp --http with OAuth, and show its pairing code.",
         discussion: """
-            For you at this Mac, not for agents: it is not an MCP tool, over stdio or HTTP. It works only with a server the Iris app's Remote access switch started with a public URL (defaults key remoteAccessPublicURL), whether or not that server runs now; with no usable public URL set it still opens the window, and warns on stderr that no server will accept it until one is.
+            For you at this Mac, not for agents: it is not an MCP tool, over stdio or HTTP. The menu's Connect an Assistant… does the same and shows the code in a window. It works only with a server the Iris app's Remote access switch started with a public URL (Settings › Public Address… in the menu, defaults key remoteAccessPublicURL), whether or not that server runs now; with no usable public URL set it still opens the window, and warns on stderr that no server will accept it until one is.
 
             Open the window, then add the connector in the assistant with <public URL>/mcp. Its browser opens <public URL>/authorize, a page that names where the sign-in returns to and asks for the code. Enter the code printed here, only if you opened this window yourself just now: a link someone else sent you can look the same. The assistant then gets the access set in Iris, nothing more.
 
@@ -187,8 +190,8 @@ struct RemoteConnect: ParsableCommand {
             let setting: Any? = publicURL ?? CFPreferencesCopyAppValue(RemoteAccessKey.publicURL as CFString, appDomain as CFString)
             if (try? publicURLSetting(setting)) ?? nil == nil || publicURLProblem(setting, stateDir: directory) != nil {
                 FileHandle.standardError.write(Data(("warning: no public URL a server would start with is set, so no server "
-                    + "will accept this window until one is: defaults write app.igdrasil.iris remoteAccessPublicURL "
-                    + "https://<host>, then turn the Remote access switch off and on (iris remote status says what is wrong)\n").utf8))
+                    + "will accept this window until one is: set it in the Iris menu, Settings › Public Address…, with the Remote access "
+                    + "switch on (iris remote status says what is wrong)\n").utf8))
             }
             object = ["code": shownPairingCode(window.code),
                       "closesAt": iso(Date(timeIntervalSince1970: TimeInterval(window.expiresAt)))]

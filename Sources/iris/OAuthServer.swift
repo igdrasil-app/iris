@@ -128,15 +128,31 @@ private func loopbackWithoutPort(_ uri: String) -> String? {
 }
 
 /// A redirect URI a client may register: https, or http to the loopback interface (MCP: "MUST be either localhost
-/// or use HTTPS"), with a host, no user, no fragment, no backslash (which a browser reads as a slash), printable ASCII
-/// only, at most `maxRedirectURILength` bytes. Compared later byte for byte.
+/// or use HTTPS"), with a plain host (`isPlainHost`), no user, no fragment, no backslash (which a browser reads as a
+/// slash), printable ASCII only, at most `maxRedirectURILength` bytes. Compared later byte for byte.
 func isRedirectURI(_ uri: String) -> Bool {
     guard uri.utf8.count <= maxRedirectURILength, uri.utf8.allSatisfy({ (0x21...0x7E).contains($0) }),
           !uri.contains("#"), !uri.contains("\\"), let parts = URLComponents(string: uri),
-          parts.user == nil, parts.password == nil, let host = parts.host, !host.isEmpty,
+          parts.user == nil, parts.password == nil, let host = parts.encodedHost, isPlainHost(host),
           parts.port.map({ (1...65535).contains($0) }) ?? true else { return false }
     if uri.hasPrefix("https://") { return parts.scheme == "https" }
     return uri.hasPrefix("http://") && parts.scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(host)
+}
+
+/// A host the owner can read as it is: lower-case ASCII letters, digits, dots and dashes (an international name only
+/// as xn-- punycode), or [::1], the one bracketed form; never a percent escape, which would show one host and be another.
+func isPlainHost(_ host: String) -> Bool {
+    host == "[::1]" || (!host.isEmpty && host.utf8.allSatisfy {
+        (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2E || $0 == 0x2D
+    })
+}
+
+/// Where a sign-in returns to, as the sign-in page, the grant and the menu all show it: the host, and :port when the
+/// URI has one. Nil for a URI without a plain host. The host as written (`encodedHost`): `percentEncodedHost` turns
+/// xn-- punycode into escaped Unicode.
+func signInHost(_ uri: String) -> String? {
+    guard let parts = URLComponents(string: uri), let host = parts.encodedHost, isPlainHost(host) else { return nil }
+    return host + (parts.port.map { ":\($0)" } ?? "")
 }
 
 /// A client registered with `/register`. Its id is not a secret: it travels in the browser's address bar. The name
@@ -319,7 +335,8 @@ final class AuthorizationServer {
         guard let uris = request["redirect_uris"] as? [String], (1...maxRedirectURIs).contains(uris.count),
               uris.allSatisfy(isRedirectURI) else {
             return oauthError("invalid_redirect_uri", "redirect_uris must list 1 to \(maxRedirectURIs) URIs, each https "
-                + "or http to localhost, 127.0.0.1 or [::1], with no fragment and at most \(maxRedirectURILength) characters")
+                + "or http to localhost, 127.0.0.1 or [::1], with a host of lower-case letters, digits, dots and dashes "
+                + "(xn-- for an international name), no fragment, and at most \(maxRedirectURILength) characters")
         }
         // Omitted, RFC 7591's default would be client_secret_basic; a public client is registered instead and told so.
         if let method = request["token_endpoint_auth_method"], method as? String != "none" {
@@ -491,7 +508,8 @@ final class AuthorizationServer {
         let refresh = refreshToken(grant: id)
         let grant = OAuthGrant(client: client, resource: found.resource, scope: grantScope, issuedAt: seconds,
                                access: .init(sha256: tokenDigest(access), expiresAt: seconds + accessTokenLifetime),
-                               refresh: .init(sha256: tokenDigest(refresh), expiresAt: seconds + refreshTokenLifetime), id: id)
+                               refresh: .init(sha256: tokenDigest(refresh), expiresAt: seconds + refreshTokenLifetime), id: id,
+                               connectedAt: seconds, redirectHost: signInHost(found.redirectURI))
         var full = false
         do {
             try updateTokenStore(tokenStore) { grants in

@@ -355,6 +355,8 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(entry.marks, ["oauth-authorize", "authorize-page"])
 
         XCTAssertTrue(String(decoding: page.body!, as: UTF8.self).contains("12 characters"))
+        XCTAssertTrue(String(decoding: page.body!, as: UTF8.self).contains(">\(try XCTUnwrap(signInHost(redirect)))<"),
+                      "the host as signInHost gives it")
 
         // A wrong code: a page that says so; the window stays open.
         let wrong = post(request + [("pairing_code", "0000-0000-0000"), ("decision", "approve")], log: &entry)
@@ -403,6 +405,10 @@ final class OAuthAuthorizeTests: XCTestCase {
         XCTAssertEqual(exchange.status, 200)
         let access = try XCTUnwrap((try JSONSerialization.jsonObject(with: exchange.body!) as? [String: Any])?["access_token"] as? String)
         XCTAssertEqual(send("POST", "/mcp", headers: [("Authorization", "Bearer \(access)")], body: Data("{}".utf8)).status, 299)
+        // The page, the grant and the menu's row name the same host.
+        let grants = try readTokenStore(server.tokenStore)
+        XCTAssertEqual(grants.first?.redirectHost, signInHost(redirect))
+        XCTAssertEqual(assistantRows(grants, try readClientStore(server.clientStore)).map(\.host), [signInHost(redirect)])
 
         // The same form once its code was used: a page, never the code again.
         let used = post(submit, log: &entry)

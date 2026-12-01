@@ -224,11 +224,17 @@ final class OAuthServerTests: XCTestCase {
         for bad: Any in [[], ["http://example.com/cb"], ["https://a.b/cb#x"], ["https://user@a.b/cb"], ["https://a.b\\@c/cb"],
                          ["https://a.b/c b"], ["https://a.b/\u{7}"], ["https://a.b/é"], ["https://" + String(repeating: "a", count: 510)],
                          Array(repeating: redirect, count: 5), ["javascript:alert(1)"], ["https:///cb"], ["HTTPS://a.b/cb"],
-                         ["http://localhost.evil.com/cb"], ["http://127.0.0.1:0/cb"], [redirect, 7], "https://a.b/cb"] {
+                         ["http://localhost.evil.com/cb"], ["http://127.0.0.1:0/cb"], [redirect, 7], "https://a.b/cb",
+                         // Hosts that are not plain: escapes, which show one host and are another (a dot, a line
+                         // break, a right-to-left mark, a slash), capitals, a bracket other than [::1], an underscore.
+                         ["https://claude%2Eai/cb"], ["https://claude.ai%0a/cb"], ["https://claude.ai%E2%80%AE/cb"],
+                         ["https://Claude.ai/cb"], ["https://xn--cld-ula.ai%2F/cb"], ["http://[::2]/cb"],
+                         ["https://a_b.c/cb"]] {
             refused(["redirect_uris": bad], "invalid_redirect_uri", "\(bad)")
         }
         refused(["client_name": "x"], "invalid_redirect_uri", "none given")
-        for good in ["http://localhost:8080/callback", "http://[::1]:9/cb", "https://a.b:8443/cb?x=1", "http://127.0.0.1/cb"] {
+        for good in ["http://localhost:8080/callback", "http://[::1]:9/cb", "https://a.b:8443/cb?x=1", "http://127.0.0.1/cb",
+                     "https://xn--bcher-kva.example/cb", "https://a.b/cb%20x"] {
             XCTAssertEqual(register(json(["redirect_uris": [good]])).status, 201, good)
         }
         refused(["redirect_uris": [redirect], "token_endpoint_auth_method": "client_secret_basic"], "invalid_client_metadata", "secret")
@@ -378,6 +384,10 @@ final class OAuthServerTests: XCTestCase {
         let access1 = first.body["access_token"] as! String
         let refresh1 = first.body["refresh_token"] as! String
         XCTAssertTrue(call(access1))
+        // What the menu shows of it: when it connected, and the host its sign-in returned to.
+        let made = try XCTUnwrap(readTokenStore(server.tokenStore).first)
+        XCTAssertNotNil(made.connectedAt)
+        XCTAssertEqual(made.redirectHost, "claude.ai")
 
         // Another client, another scope or resource: refused, and nothing rotated.
         XCTAssertEqual(refresh(refresh1, client: "iris_c_two").body["error"] as? String, "invalid_grant")
@@ -394,6 +404,9 @@ final class OAuthServerTests: XCTestCase {
         XCTAssertEqual(refreshTokenGrant(refresh1), refreshTokenGrant(refresh2), "the same grant")
         XCTAssertFalse(call(access1), "the old access token ends with the refresh")
         XCTAssertTrue(call(access2))
+        let refreshed = try XCTUnwrap(readTokenStore(server.tokenStore).first)
+        XCTAssertEqual(refreshed.connectedAt, made.connectedAt, "a refresh keeps when it connected")
+        XCTAssertEqual(refreshed.redirectHost, made.redirectHost)
 
         // The rotated one again: the grant ends, its current tokens with it.
         let reused = refresh(refresh1, now: Date().addingTimeInterval(TimeInterval(refreshRetryWindow + 1)))
