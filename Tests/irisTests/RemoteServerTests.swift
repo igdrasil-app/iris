@@ -207,6 +207,25 @@ final class RemoteServerTests: XCTestCase {
         XCTAssertEqual(switched.port, defaultHTTPPort)
     }
 
+    /// --public-url is passed only when the defaults key holds one, as it is set.
+    @MainActor
+    func testPublicURL() throws {
+        let arguments = folder + "/arguments"
+        let serving = try script("echo \"$@\" > '\(arguments)'; echo '{\"port\": 1}'; exec sleep 600")
+        for (set, passed) in [(nil, ""), ("", ""), ("https://mac.example.ts.net", " --public-url https://mac.example.ts.net")] {
+            try? FileManager.default.removeItem(atPath: arguments)
+            defaults.set(set, forKey: RemoteAccessKey.publicURL)
+            let switched = server(serving)
+            switched.turn(on: true)
+            wait(10) { switched.status.phase == .on(port: defaultHTTPPort) }
+            XCTAssertEqual(try String(contentsOfFile: arguments, encoding: .utf8),
+                           "mcp --http --port \(defaultHTTPPort) --token-file \(folder)/state/token --scope-file \(folder)/state/scope "
+                           + "--state-dir \(folder)/state\(passed)\n", set ?? "unset")
+            switched.turn(on: false)
+            wait(10) { switched.status.pid == nil }
+        }
+    }
+
     /// A launch that fails leaves no descriptor open: the pipes are closed, and nothing holds the child.
     @MainActor
     func testFailedLaunchesLeaveNothingOpen() throws {

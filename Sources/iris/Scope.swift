@@ -572,7 +572,7 @@ func resetScopeFile(_ path: String, now: Date = Date()) throws -> String {
 /// the old one, so a reader sees the old file or the new, never a part. Links are followed: the file they lead to
 /// is replaced. The folder must be this user's and writable by no one else, so no one can put another file in
 /// its place; one made here is open to this user only.
-private func replacePrivateFile(_ path: String, _ contents: Data, followLinks: Bool = true) throws {
+func replacePrivateFile(_ path: String, _ contents: Data, followLinks: Bool = true) throws {
     let target = followLinks ? URL(fileURLWithPath: path).resolvingSymlinksInPath().path : path
     let directory = (target as NSString).deletingLastPathComponent
     do {
