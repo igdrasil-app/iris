@@ -3,7 +3,7 @@ import XCTest
 @testable import iris
 
 /// OAuth with --public-url: the origin it takes, the metadata and the challenge, which tokens the gate lets in,
-/// and the token store. Tokens are made here; nothing in Iris issues one yet.
+/// and the token store. Tokens are made here; OAuthServerTests has the endpoints that issue them.
 final class OAuthTests: XCTestCase {
     let token = String(repeating: "t", count: 43)
     let origin = "https://mac.example.ts.net"
@@ -130,7 +130,8 @@ final class OAuthTests: XCTestCase {
                        .refuse(status: 406))
         // Anything else under .well-known, the root document included, is an unknown path behind the token.
         for other in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/",
-                      "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp/x"] {
+                      "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration",
+                      "/.well-known/oauth-protected-resource/mcp/x", "/authorize"] {
             XCTAssertEqual(gate(head([], method: "GET", target: other), token: token, accessToken: never), .refuse(status: 401), other)
             XCTAssertEqual(gate(head([("Authorization", "Bearer \(token)")], method: "GET", target: other), token: token,
                                 accessToken: never), .refuse(status: 404), other)
@@ -142,7 +143,7 @@ final class OAuthTests: XCTestCase {
     func testStoreReadOnlyWhenTheRestWouldPass() {
         var reads = 0
         let counting: (String) throws -> Bool = { _ in reads += 1; return true }
-        let bearer = ("Authorization", "Bearer some-access-token")
+        let bearer = ("Authorization", "Bearer \(accessTokenPrefix + randomText(bytes: 32))")
         for junk in [head([bearer, ("Origin", "https://example.com"), ("Content-Length", "2")]),
                      head([bearer, ("Content-Length", "2")], target: "/other"),
                      head([("Authorization", "Basic x"), ("Content-Length", "2")]),
@@ -165,11 +166,11 @@ final class OAuthTests: XCTestCase {
 
     func testAccessTokens() throws {
         let store = folder + "/" + tokenStoreName
-        let good = UUID().uuidString + UUID().uuidString
-        let expired = UUID().uuidString
-        let elsewhere = UUID().uuidString
-        let otherScope = UUID().uuidString
-        let future = UUID().uuidString
+        let good = shaped()
+        let expired = shaped()
+        let elsewhere = shaped()
+        let otherScope = shaped()
+        let future = shaped()
         // A server with writes on holds the folder's lock for its life; the store has a lock of its own.
         let server = try WriteGuard(stateDir: folder)
         defer { withExtendedLifetime(server) {} }
@@ -190,7 +191,7 @@ final class OAuthTests: XCTestCase {
         XCTAssertEqual(call(elsewhere), .invalidToken, "issued for another resource")
         XCTAssertEqual(call(otherScope), .invalidToken, "a scope other than mcp")
         XCTAssertEqual(call(future), .invalidToken, "issued in the future: the clock was set back")
-        XCTAssertEqual(call("unknown"), .invalidToken)
+        XCTAssertEqual(call(shaped()), .invalidToken)
         XCTAssertEqual(call(tokenDigest(good)), .invalidToken, "the digest is not the token")
         XCTAssertEqual(call(""), .invalidToken)
         // An access token is still only for /mcp, without an Origin.
@@ -208,7 +209,7 @@ final class OAuthTests: XCTestCase {
     /// The server's own wiring of the gate: the challenge, Allow, the document, and an unreadable store answered 503.
     func testServer() throws {
         let store = folder + "/" + tokenStoreName
-        let good = UUID().uuidString
+        let good = shaped()
         try updateTokenStore(store) { $0 = [self.grant(good)] }
         let server = HTTPServer(token: token, offering: [], writes: nil, note: "", reportsActivity: false,
                                 oauth: OAuthResource(origin: origin, store: store))
@@ -307,6 +308,8 @@ final class OAuthTests: XCTestCase {
                                        attributes: [.posixPermissions: 0o600])
         XCTAssertThrowsError(try readTokenStore(other))
     }
+
+    private func shaped() -> String { accessTokenPrefix + randomText(bytes: 32) }
 
     private func text(_ server: HTTPServer, _ head: RequestHead) -> String {
         var entry = LogEntry()

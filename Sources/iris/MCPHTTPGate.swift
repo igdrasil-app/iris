@@ -62,18 +62,28 @@ enum Gate: Equatable {
     case refuse(status: Int)
     case accept(bodyLength: Int)
     case metadata              // the protected-resource metadata document, OAuth on
-    case invalidToken          // 401 once the token store said no: the one 401 that says error="invalid_token"
+    case authorizationMetadata // the authorization server's, OAuth on
+    case oauth(OAuthEndpoint, bodyLength: Int)
+    case invalidToken          // 401 once the token store, or the token's shape, said no: the one 401 that says error="invalid_token"
+}
+
+/// The authorization server's endpoints that take a body, OAuth on.
+enum OAuthEndpoint: Equatable {
+    case register
+    case token
+
+    var contentType: String { self == .register ? "application/json" : "application/x-www-form-urlencoded" }
 }
 
 /// Every parsed request passes this before its body is read, in this order: the token, Origin, path,
 /// method, Accept, Expect, and the body's framing. Without the right token the answer is 401 whatever else is
 /// wrong. The honest exceptions: a head `parseHead` refuses is answered 400 before its token is seen, and with
 /// OAuth on (`accessToken` given: whether a bearer token, not the static one, is a valid access token; it throws
-/// when the token store cannot be read, answered 503) the metadata path is answered without one, to a GET with no
-/// Origin and no body only.
+/// when the token store cannot be read, answered 503) the two metadata paths are answered without one, to a GET
+/// with no Origin and no body only, and /register and /token are, to a POST with no Origin and a small body only.
 func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> Bool)? = nil) -> Gate {
     let path = head.target.prefix(while: { $0 != "?" })
-    if accessToken != nil && path == metadataPath {
+    if accessToken != nil && (path == metadataPath || path == authorizationMetadataPath) {
         guard head.values("origin").isEmpty else { return .refuse(status: 403) }
         guard head.method == "GET" else { return .refuse(status: 405) }
         if let refusal = acceptAndExpect(head) { return refusal }
@@ -81,7 +91,19 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> B
         guard head.values("transfer-encoding").isEmpty, lengths.allSatisfy({ $0 == "0" }), lengths.count <= 1 else {
             return .refuse(status: 400)
         }
-        return .metadata
+        return path == metadataPath ? .metadata : .authorizationMetadata
+    }
+    if accessToken != nil, let endpoint = [registerPath: OAuthEndpoint.register, tokenPath: .token][String(path)] {
+        // Called server to server, never from a page: a browser's request is refused.
+        guard head.values("origin").isEmpty else { return .refuse(status: 403) }
+        guard head.method == "POST" else { return .refuse(status: 405) }
+        if let refusal = acceptAndExpect(head) { return refusal }
+        let types = head.values("content-type")
+        guard types.count == 1, types[0].split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespaces).lowercased() == endpoint.contentType else { return .refuse(status: 415) }
+        let framed = framing(head, limit: maxOAuthBody)
+        guard case .accept(let length) = framed else { return framed }
+        return .oauth(endpoint, bodyLength: length)
     }
     guard let given = bearerToken(head) else { return .refuse(status: 401) }
     if !sameSecret(given, token) {
@@ -92,6 +114,8 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> B
             return .refuse(status: 401)
         }
         guard head.method == "POST" else { return .refuse(status: 405) }
+        // Not the shape of an access token Iris issues: invalid without a read.
+        guard hasAccessTokenShape(given) else { return .invalidToken }
         do {
             guard try accessToken(given) else { return .invalidToken }
         } catch {
@@ -102,8 +126,12 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> B
     guard path == "/mcp" else { return .refuse(status: 404) }
     guard head.method == "POST" else { return .refuse(status: 405) }
     if let refusal = acceptAndExpect(head) { return refusal }
+    return framing(head, limit: maxBody)
+}
 
-    // One Content-Length of ASCII digits and no Transfer-Encoding: a body framed two ways is refused.
+/// One Content-Length of ASCII digits and no Transfer-Encoding: a body framed two ways is refused (400), and one
+/// longer than `limit` is 413.
+private func framing(_ head: RequestHead, limit: Int) -> Gate {
     let lengths = head.values("content-length")
     guard lengths.count == 1, head.values("transfer-encoding").isEmpty,
           let digits = lengths.first, !digits.isEmpty, digits.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else {
@@ -111,8 +139,8 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> B
     }
     // Judged by its digits before it is converted, so an enormous number never is.
     let significant = digits.drop(while: { $0 == "0" })
-    guard significant.count <= String(maxBody).count, let length = Int(significant.isEmpty ? "0" : String(significant)),
-          length <= maxBody else { return .refuse(status: 413) }
+    guard significant.count <= String(limit).count, let length = Int(significant.isEmpty ? "0" : String(significant)),
+          length <= limit else { return .refuse(status: 413) }
     return .accept(bodyLength: length)
 }
 
