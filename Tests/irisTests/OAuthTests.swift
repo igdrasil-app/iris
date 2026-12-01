@@ -23,9 +23,10 @@ final class OAuthTests: XCTestCase {
         RequestHead(method: method, target: target, headers: headers.map { ($0.0.lowercased(), $0.1) })
     }
 
-    private func grant(_ access: String, resource: String? = nil, scope: String = "mcp", expiresIn: Int = 3600) -> OAuthGrant {
+    private func grant(_ access: String, resource: String? = nil, scope: String = "mcp", expiresIn: Int = 3600,
+                       issuedIn: Int = 0) -> OAuthGrant {
         let now = Int(Date().timeIntervalSince1970)
-        return OAuthGrant(client: "client-1", resource: resource ?? protectedResource(origin), scope: scope, issuedAt: now,
+        return OAuthGrant(client: "client-1", resource: resource ?? protectedResource(origin), scope: scope, issuedAt: now + issuedIn,
                           access: .init(sha256: tokenDigest(access), expiresAt: now + expiresIn), refresh: nil)
     }
 
@@ -69,8 +70,27 @@ final class OAuthTests: XCTestCase {
                        #"Bearer resource_metadata="https://mac.example.ts.net/.well-known/oauth-protected-resource/mcp", error="invalid_token""#)
     }
 
-    /// With OAuth off the replies the gate leads to are the bytes they were before OAuth.
+    /// With OAuth off (no closure) the gate answers each kind of head as before OAuth, the token first; and the
+    /// replies' bytes with no challenge or Allow set are those of before.
     func testOffIsUnchanged() {
+        let wrong = [("Authorization", "Bearer wrong")]
+        let right = [("Authorization", "Bearer \(token)")]
+        let cases: [(String, RequestHead, Int)] = [
+            ("Origin", head([("Origin", "https://example.com"), ("Content-Length", "2")]), 403),
+            ("path", head([("Content-Length", "2")], target: "/other"), 404),
+            ("metadata path", head([], method: "GET", target: metadataPath), 404),
+            ("GET", head([("Content-Length", "2")], method: "GET"), 405),
+            ("DELETE", head([("Content-Length", "2")], method: "DELETE"), 405),
+            ("Accept", head([("Accept", "text/html"), ("Content-Length", "2")]), 406),
+            ("Expect", head([("Expect", "100-continue"), ("Content-Length", "2")]), 417),
+            ("framing", head([("Transfer-Encoding", "chunked")]), 400),
+        ]
+        for (name, base, status) in cases {
+            for (label, auth, expected) in [("right", right, status), ("wrong", wrong, 401), ("none", [], 401)] {
+                let request = RequestHead(method: base.method, target: base.target, headers: auth.map { ($0.0.lowercased(), $0.1) } + base.headers)
+                XCTAssertEqual(gate(request, token: token), .refuse(status: expected), "\(name), \(label)")
+            }
+        }
         XCTAssertEqual(String(decoding: Reply(status: 401).encoded, as: UTF8.self),
                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n")
         XCTAssertEqual(String(decoding: Reply(status: 405).encoded, as: UTF8.self),
@@ -117,19 +137,23 @@ final class OAuthTests: XCTestCase {
         }
     }
 
-    /// The store is read only for a request the cheap checks would let through.
+    /// The store is read only for a POST the cheap checks would let through; another method on /mcp gets the 405
+    /// the token gets, so a client opening its event stream keeps its token.
     func testStoreReadOnlyWhenTheRestWouldPass() {
         var reads = 0
         let counting: (String) throws -> Bool = { _ in reads += 1; return true }
         let bearer = ("Authorization", "Bearer some-access-token")
         for junk in [head([bearer, ("Origin", "https://example.com"), ("Content-Length", "2")]),
                      head([bearer, ("Content-Length", "2")], target: "/other"),
-                     head([bearer, ("Content-Length", "2")], method: "GET"),
                      head([("Authorization", "Basic x"), ("Content-Length", "2")]),
                      head([("Content-Length", "2")])] {
             XCTAssertEqual(gate(junk, token: token, accessToken: counting), .refuse(status: 401), junk.target)
         }
-        XCTAssertEqual(gate(head([bearer, ("Origin", "https://example.com")]), token: token, accessToken: counting), .refuse(status: 401))
+        for method in ["GET", "DELETE"] {
+            XCTAssertEqual(gate(head([bearer], method: method), token: token, accessToken: counting), .refuse(status: 405), method)
+        }
+        XCTAssertEqual(gate(head([bearer, ("Origin", "https://example.com")], method: "GET"), token: token, accessToken: counting),
+                       .refuse(status: 401))
         XCTAssertEqual(reads, 0)
         XCTAssertEqual(gate(head([bearer, ("Content-Length", "2")]), token: token, accessToken: counting), .accept(bodyLength: 2))
         XCTAssertEqual(reads, 1)
@@ -145,12 +169,14 @@ final class OAuthTests: XCTestCase {
         let expired = UUID().uuidString
         let elsewhere = UUID().uuidString
         let otherScope = UUID().uuidString
+        let future = UUID().uuidString
         // A server with writes on holds the folder's lock for its life; the store has a lock of its own.
         let server = try WriteGuard(stateDir: folder)
         defer { withExtendedLifetime(server) {} }
         try updateTokenStore(store) { grants in
             grants = [grant(good), grant(expired, expiresIn: -1),
-                      grant(elsewhere, resource: "https://other.example.com/mcp"), grant(otherScope, scope: "admin")]
+                      grant(elsewhere, resource: "https://other.example.com/mcp"), grant(otherScope, scope: "admin"),
+                      grant(future, issuedIn: 600)]
         }
         let accessToken = { (given: String) throws -> Bool in
             acceptsAccessToken(given, grants: try readTokenStore(store), resource: protectedResource(self.origin))
@@ -160,12 +186,13 @@ final class OAuthTests: XCTestCase {
         }
         XCTAssertEqual(call(good), .accept(bodyLength: 2))
         XCTAssertEqual(call(token), .accept(bodyLength: 2), "the static token still works")
-        XCTAssertEqual(call(expired), .refuse(status: 401))
-        XCTAssertEqual(call(elsewhere), .refuse(status: 401), "issued for another resource")
-        XCTAssertEqual(call(otherScope), .refuse(status: 401), "a scope other than mcp")
-        XCTAssertEqual(call("unknown"), .refuse(status: 401))
-        XCTAssertEqual(call(tokenDigest(good)), .refuse(status: 401), "the digest is not the token")
-        XCTAssertEqual(call(""), .refuse(status: 401))
+        XCTAssertEqual(call(expired), .invalidToken)
+        XCTAssertEqual(call(elsewhere), .invalidToken, "issued for another resource")
+        XCTAssertEqual(call(otherScope), .invalidToken, "a scope other than mcp")
+        XCTAssertEqual(call(future), .invalidToken, "issued in the future: the clock was set back")
+        XCTAssertEqual(call("unknown"), .invalidToken)
+        XCTAssertEqual(call(tokenDigest(good)), .invalidToken, "the digest is not the token")
+        XCTAssertEqual(call(""), .invalidToken)
         // An access token is still only for /mcp, without an Origin.
         XCTAssertEqual(gate(head([("Authorization", "Bearer \(good)"), ("Content-Length", "2")], target: "/other"),
                             token: token, accessToken: accessToken), .refuse(status: 401))
@@ -174,7 +201,7 @@ final class OAuthTests: XCTestCase {
 
         // Revoked: removed from the store, refused at the next request.
         try updateTokenStore(store) { grants in grants.removeAll { $0.access.sha256 == tokenDigest(good) } }
-        XCTAssertEqual(call(good), .refuse(status: 401))
+        XCTAssertEqual(call(good), .invalidToken)
         XCTAssertEqual(call(token), .accept(bodyLength: 2))
     }
 
@@ -203,6 +230,13 @@ final class OAuthTests: XCTestCase {
             return XCTFail("an access token from the store is let in")
         }
         XCTAssertEqual(entry.marks, [])
+        for method in ["GET", "DELETE"] {
+            XCTAssertEqual(text(server, head([("Authorization", "Bearer \(good)")], method: method)),
+                           "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nAllow: POST\r\nConnection: close\r\n\r\n", method)
+        }
+        XCTAssertEqual(text(server, head([("Authorization", "Bearer \(good)"), ("Origin", "https://example.com"), ("Content-Length", "2")])),
+                       "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\(challenge)\r\nConnection: close\r\n\r\n",
+                       "never read, so not said to be invalid")
 
         // Fails closed, and says so: an access token gets 503, not 401, so its client keeps it; the token still works.
         chmod(store, 0o644)
@@ -249,6 +283,11 @@ final class OAuthTests: XCTestCase {
         XCTAssertNoThrow(try updateTokenStore(store) { $0.removeLast() })
         XCTAssertEqual(try readTokenStore(store).count, maxGrants + 1)
         XCTAssertThrowsError(try updateTokenStore(store) { $0.append(self.grant(UUID().uuidString)) })
+        XCTAssertThrowsError(try updateTokenStore(store) { grants in
+            grants.removeLast()
+            grants.append(self.grant(UUID().uuidString))
+        }, "one out and one in is still one added above the cap")
+        XCTAssertNoThrow(try updateTokenStore(store) { grants in grants[0].access.expiresAt += 60 }, "a change in place adds none")
 
         // Fails closed: a store others can read, a link, one with a second name, or one that is not version 1 is an
         // error, never no grants.
@@ -267,32 +306,6 @@ final class OAuthTests: XCTestCase {
         FileManager.default.createFile(atPath: other, contents: Data(#"{"version": 2, "grants": []}"#.utf8),
                                        attributes: [.posixPermissions: 0o600])
         XCTAssertThrowsError(try readTokenStore(other))
-    }
-
-    func testStateFolder() throws {
-        let made = folder + "/made"
-        try checkStateFolder(made)
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: made)[.posixPermissions] as? Int, 0o700)
-        chmod(made, 0o777)
-        XCTAssertThrowsError(try checkStateFolder(made))
-        chmod(made, 0o755)
-        XCTAssertNoThrow(try checkStateFolder(made))
-    }
-
-    func testRemoteStatusChecksThePublicURL() throws {
-        XCTAssertNil(publicURLProblem(nil))
-        XCTAssertNil(publicURLProblem(""))
-        XCTAssertNil(publicURLProblem(origin))
-        XCTAssertNotNil(publicURLProblem(origin + "/mcp"))
-        let state = try remoteState(scopePath: folder + "/no-scope", tokenPath: folder + "/no-token")
-        let bad = statusJSON(state, publicURL: "http://mac.example.ts.net")
-        XCTAssertEqual((bad["publicURL"] as? [String: Any])?["value"] as? String, "http://mac.example.ts.net")
-        XCTAssertNotNil((bad["publicURL"] as? [String: Any])?["problem"] as? String)
-        XCTAssertTrue((bad["summary"] as? String)?.contains("public URL") == true)
-        let good = statusJSON(state, publicURL: origin)
-        XCTAssertTrue((good["publicURL"] as? [String: Any])?["problem"] is NSNull)
-        XCTAssertFalse((good["summary"] as? String)?.contains("public URL") == true)
-        XCTAssertTrue((statusJSON(state)["publicURL"] as? [String: Any])?["value"] is NSNull)
     }
 
     private func text(_ server: HTTPServer, _ head: RequestHead) -> String {

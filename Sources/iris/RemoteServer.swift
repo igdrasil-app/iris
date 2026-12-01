@@ -249,7 +249,9 @@ final class RemoteServer {
     private func launch() {
         let port = self.port
         let inbox = self.inbox
+        let publicURL: String?
         do {
+            publicURL = try publicURLSetting(defaults.object(forKey: RemoteAccessKey.publicURL))
             try createIfMissing(expanded(tokenFile ?? defaultTokenFile), Data((newToken() + "\n").utf8))
             try createIfMissing(expanded(scopeFile ?? defaultScopeFile), Data((sharesNothing + "\n").utf8))
         } catch {
@@ -262,7 +264,7 @@ final class RemoteServer {
             + (tokenFile.map { ["--token-file", $0] } ?? []) + (scopeFile.map { ["--scope-file", $0] } ?? [])
             + (stateDir.map { ["--state-dir", $0] } ?? [])
             // Passed as set: one the server refuses stops its start, and the menu shows why.
-            + (defaults.string(forKey: RemoteAccessKey.publicURL).flatMap { $0.isEmpty ? nil : ["--public-url", $0] } ?? [])
+            + (publicURL.map { ["--public-url", $0] } ?? [])
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         var environment = ProcessInfo.processInfo.environment
         environment["IRIS_MENU_BAR"] = nil

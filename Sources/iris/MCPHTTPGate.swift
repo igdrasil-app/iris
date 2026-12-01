@@ -62,6 +62,7 @@ enum Gate: Equatable {
     case refuse(status: Int)
     case accept(bodyLength: Int)
     case metadata              // the protected-resource metadata document, OAuth on
+    case invalidToken          // 401 once the token store said no: the one 401 that says error="invalid_token"
 }
 
 /// Every parsed request passes this before its body is read, in this order: the token, Origin, path,
@@ -84,12 +85,15 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> B
     }
     guard let given = bearerToken(head) else { return .refuse(status: 401) }
     if !sameSecret(given, token) {
-        // The store is read only for a request the checks below would let through, so neither junk nor a browser
-        // ever causes a read; the others still get 401, as before.
-        guard let accessToken, head.values("origin").allSatisfy(allowedOrigins.contains), path == "/mcp",
-              head.method == "POST" else { return .refuse(status: 401) }
+        // The store is read only for a POST the checks below would let through, so neither junk nor a browser ever
+        // causes a read. Another method on /mcp (a client opening its event stream with GET, or ending with DELETE)
+        // gets the 405 the token gets, so a client keeps a token that may be good; the rest 401, as before.
+        guard let accessToken, head.values("origin").allSatisfy(allowedOrigins.contains), path == "/mcp" else {
+            return .refuse(status: 401)
+        }
+        guard head.method == "POST" else { return .refuse(status: 405) }
         do {
-            guard try accessToken(given) else { return .refuse(status: 401) }
+            guard try accessToken(given) else { return .invalidToken }
         } catch {
             return .refuse(status: 503)
         }

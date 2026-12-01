@@ -9,6 +9,7 @@ import Foundation
 let metadataPath = "/.well-known/oauth-protected-resource/mcp"
 /// The one scope a grant may hold now.
 let grantScope = "mcp"
+private let issuedSlack = 300
 
 let tokenStoreName = "http-oauth-tokens"
 let maxGrants = 64
@@ -49,7 +50,7 @@ func resourceMetadata(_ origin: String) -> [String: Any] {
     ["resource": protectedResource(origin), "authorization_servers": [origin], "bearer_methods_supported": ["header"]]
 }
 
-/// The WWW-Authenticate value of a 401 with OAuth on. `presented`: the request carried a bearer token, which failed.
+/// The WWW-Authenticate value of a 401 with OAuth on. `presented`: the token store was asked, and said no.
 func oauthChallenge(_ origin: String, presented: Bool) -> String {
     #"Bearer resource_metadata="\#(origin + metadataPath)""# + (presented ? #", error="invalid_token""# : "")
 }
@@ -98,10 +99,10 @@ func readTokenStore(_ path: String) throws -> [OAuthGrant] {
 func updateTokenStore(_ path: String, _ change: (inout [OAuthGrant]) throws -> Void) throws {
     try withScopeLock(path) {
         var grants = try readTokenStore(path)
-        let before = grants.count
+        let before = Set(grants.map(\.access.sha256))
         try change(&grants)
-        // A change that adds none, a revocation above all, is never refused for the count.
-        guard grants.count <= max(before, maxGrants) else {
+        // A change that adds no grant, a revocation above all, is never refused for the count.
+        guard grants.count <= maxGrants || grants.allSatisfy({ before.contains($0.access.sha256) }) else {
             throw IrisError("at most \(maxGrants) sign-ins are kept; revoke one first")
         }
         let encoder = JSONEncoder()
@@ -113,7 +114,8 @@ func updateTokenStore(_ path: String, _ change: (inout [OAuthGrant]) throws -> V
 }
 
 /// Whether `token` is the access token of a grant for `resource` and `grantScope` that has not expired. Every grant is compared,
-/// each digest in full, so the time taken says nothing about which one is near.
+/// each digest in full, so the time taken says nothing about which one is near. Expiry follows the wall clock, so a
+/// grant issued more than `issuedSlack` seconds in the future is refused: setting the clock back never revives one.
 func acceptsAccessToken(_ token: String, grants: [OAuthGrant], resource: String, now: Date = Date()) -> Bool {
     let given = Array(tokenDigest(token).utf8)
     let seconds = Int(now.timeIntervalSince1970)
@@ -122,7 +124,8 @@ func acceptsAccessToken(_ token: String, grants: [OAuthGrant], resource: String,
         let stored = Array(grant.access.sha256.utf8)
         var difference: UInt8 = stored.count == given.count ? 0 : 1
         for index in given.indices where index < stored.count { difference |= given[index] ^ stored[index] }
-        if difference == 0 && grant.resource == resource && grant.scope == grantScope && grant.access.expiresAt > seconds {
+        if difference == 0 && grant.resource == resource && grant.scope == grantScope && grant.access.expiresAt > seconds
+            && grant.issuedAt <= seconds + issuedSlack {
             accepted = true
         }
     }
@@ -140,16 +143,39 @@ func checkStateFolder(_ stateDir: String) throws {
     } catch {
         throw IrisError("cannot use \(directory) as the state folder: \(error.localizedDescription)")
     }
+    try checkExistingStateFolder(directory)
+}
+
+/// The same check without making anything: a missing folder passes, since the server makes it.
+func checkExistingStateFolder(_ stateDir: String) throws {
+    let directory = (stateDir as NSString).expandingTildeInPath
+    var info = stat()
+    if lstat(directory, &info) != 0 && errno == ENOENT { return }
     let descriptor = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard descriptor >= 0 else { throw IrisError("cannot open the state folder \(directory): \(String(cString: strerror(errno)))") }
     defer { close(descriptor) }
     try checkFolder(descriptor, directory, "the state folder", forbidden: 0o022, only: "writable by you only", fix: "chmod go-w")
 }
 
-/// What is wrong with the public URL set for the switch's server, in the words that server would stop with; nil
-/// when none is set or it would do.
-func publicURLProblem(_ value: String?) -> String? {
-    guard let value, !value.isEmpty else { return nil }
-    do { _ = try publicOrigin(value) } catch { return "\(error)" }
+/// The public URL the switch passes its server, from the app's defaults value: nil when unset or empty, an error
+/// when it is not text.
+func publicURLSetting(_ value: Any?) throws -> String? {
+    guard let value else { return nil }
+    guard let text = value as? String else {
+        throw IrisError("\(RemoteAccessKey.publicURL) must be text, like https://mac.example.ts.net")
+    }
+    return text.isEmpty ? nil : text
+}
+
+/// What would stop the switch's server with this defaults value for the public URL, in its words; nil when none is
+/// set or nothing would. Makes nothing.
+func publicURLProblem(_ value: Any?, stateDir: String = defaultStateDir) -> String? {
+    do {
+        guard let url = try publicURLSetting(value) else { return nil }
+        _ = try publicOrigin(url)
+        try checkExistingStateFolder(stateDir)
+    } catch {
+        return "\(error)"
+    }
     return nil
 }

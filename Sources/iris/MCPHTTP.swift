@@ -406,8 +406,10 @@ final class HTTPServer {
         case .refuse(let status):
             guard let oauth else { return .reply(Reply(status: status)) }
             let isMetadata = head.target.prefix(while: { $0 != "?" }) == metadataPath
-            return .reply(Reply(status: status, challenge: oauthChallenge(oauth.origin, presented: bearerToken(head) != nil),
+            return .reply(Reply(status: status, challenge: oauthChallenge(oauth.origin, presented: false),
                                 allow: isMetadata ? "GET" : "POST"))
+        case .invalidToken:
+            return .reply(Reply(status: 401, challenge: oauthChallenge(oauth?.origin ?? "", presented: true)))
         case .metadata:
             return .reply(json(200, resourceMetadata(oauth?.origin ?? "")))
         case .accept(let length):
