@@ -67,11 +67,12 @@ enum Gate: Equatable {
 /// Every parsed request passes this before its body is read, in this order: the token, Origin, path,
 /// method, Accept, Expect, and the body's framing. Without the right token the answer is 401 whatever else is
 /// wrong. The honest exceptions: a head `parseHead` refuses is answered 400 before its token is seen, and with
-/// OAuth on (`accessToken` given: whether a bearer token, not the static one, is a valid access token) the two
-/// metadata paths are answered without one, to a GET with no Origin and no body only.
-func gate(_ head: RequestHead, token: String, accessToken: ((String) -> Bool)? = nil) -> Gate {
+/// OAuth on (`accessToken` given: whether a bearer token, not the static one, is a valid access token; it throws
+/// when the token store cannot be read, answered 503) the metadata path is answered without one, to a GET with no
+/// Origin and no body only.
+func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> Bool)? = nil) -> Gate {
     let path = head.target.prefix(while: { $0 != "?" })
-    if accessToken != nil && metadataPaths.contains(String(path)) {
+    if accessToken != nil && path == metadataPath {
         guard head.values("origin").isEmpty else { return .refuse(status: 403) }
         guard head.method == "GET" else { return .refuse(status: 405) }
         if let refusal = acceptAndExpect(head) { return refusal }
@@ -81,8 +82,18 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) -> Bool)? =
         }
         return .metadata
     }
-    guard let given = bearerToken(head),
-          sameSecret(given, token) || accessToken?(given) == true else { return .refuse(status: 401) }
+    guard let given = bearerToken(head) else { return .refuse(status: 401) }
+    if !sameSecret(given, token) {
+        // The store is read only for a request the checks below would let through, so neither junk nor a browser
+        // ever causes a read; the others still get 401, as before.
+        guard let accessToken, head.values("origin").allSatisfy(allowedOrigins.contains), path == "/mcp",
+              head.method == "POST" else { return .refuse(status: 401) }
+        do {
+            guard try accessToken(given) else { return .refuse(status: 401) }
+        } catch {
+            return .refuse(status: 503)
+        }
+    }
     guard head.values("origin").allSatisfy(allowedOrigins.contains) else { return .refuse(status: 403) }
     guard path == "/mcp" else { return .refuse(status: 404) }
     guard head.method == "POST" else { return .refuse(status: 405) }

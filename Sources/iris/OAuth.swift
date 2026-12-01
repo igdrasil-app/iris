@@ -4,10 +4,11 @@ import Foundation
 // `iris mcp --http --public-url` as an OAuth protected resource: the metadata document, the 401's challenge, and
 // the store of the access tokens it accepts besides the static token. Nothing here issues a token.
 
-let protectedResourcePath = "/.well-known/oauth-protected-resource"
-/// RFC 9728 puts the well-known string between the host and the resource's path, /mcp; the MCP specification also
-/// has clients try it at the root.
-let metadataPaths = [protectedResourcePath + "/mcp", protectedResourcePath]
+/// RFC 9728 puts the well-known string between the host and the resource's path, /mcp. Only there: a document at
+/// the root would have to name the origin as its resource (RFC 9728 3.3), and tokens are for /mcp alone.
+let metadataPath = "/.well-known/oauth-protected-resource/mcp"
+/// The one scope a grant may hold now.
+let grantScope = "mcp"
 
 let tokenStoreName = "http-oauth-tokens"
 let maxGrants = 64
@@ -42,16 +43,15 @@ private func isHostName(_ host: Substring) -> Bool {
 /// The resource a token must be issued for: the MCP endpoint at the public origin.
 func protectedResource(_ origin: String) -> String { origin + "/mcp" }
 
-/// The RFC 9728 document, the same at both well-known paths. No scopes_supported: none is defined yet, and a client
-/// would ask for what it lists.
+/// The RFC 9728 document. No scopes_supported: a client would ask for what it lists, and scopes are not settled yet;
+/// no resource_name, which would only tell anyone what answers here.
 func resourceMetadata(_ origin: String) -> [String: Any] {
-    ["resource": protectedResource(origin), "authorization_servers": [origin], "bearer_methods_supported": ["header"],
-     "resource_name": "Iris"]
+    ["resource": protectedResource(origin), "authorization_servers": [origin], "bearer_methods_supported": ["header"]]
 }
 
 /// The WWW-Authenticate value of a 401 with OAuth on. `presented`: the request carried a bearer token, which failed.
 func oauthChallenge(_ origin: String, presented: Bool) -> String {
-    #"Bearer resource_metadata="\#(origin + metadataPaths[0])""# + (presented ? #", error="invalid_token""# : "")
+    #"Bearer resource_metadata="\#(origin + metadataPath)""# + (presented ? #", error="invalid_token""# : "")
 }
 
 /// One sign-in: its access token and, once tokens are issued, its refresh token, kept as SHA-256 digests only.
@@ -80,11 +80,13 @@ func tokenDigest(_ token: String) -> String {
 
 /// The grants in the store at `path`; none when there is no file. Read whole each time it is asked, so a grant
 /// removed by another process is refused from the next request on. A file that is not this user's alone, a link,
-/// too long, or not version 1 is an error, and the caller accepts no OAuth token.
+/// one with a second name (a hard link to an old store would bring back revoked grants), too long, or not version 1
+/// is an error, and the caller accepts no OAuth token.
 func readTokenStore(_ path: String) throws -> [OAuthGrant] {
     var info = stat()
     if lstat(path, &info) != 0 && errno == ENOENT { return [] }
-    let data = try readPrivateFile(path, noun: "token store", recipe: "remove it", limit: tokenStoreLimit, followLinks: false)
+    let data = try readPrivateFile(path, noun: "token store", recipe: "remove it", limit: tokenStoreLimit, followLinks: false,
+                                   oneName: true)
     guard let store = try? JSONDecoder().decode(TokenStore.self, from: data), store.version == 1 else {
         throw IrisError("\(path) is not a token store Iris can read")
     }
@@ -96,8 +98,12 @@ func readTokenStore(_ path: String) throws -> [OAuthGrant] {
 func updateTokenStore(_ path: String, _ change: (inout [OAuthGrant]) throws -> Void) throws {
     try withScopeLock(path) {
         var grants = try readTokenStore(path)
+        let before = grants.count
         try change(&grants)
-        guard grants.count <= maxGrants else { throw IrisError("at most \(maxGrants) sign-ins are kept; revoke one first") }
+        // A change that adds none, a revocation above all, is never refused for the count.
+        guard grants.count <= max(before, maxGrants) else {
+            throw IrisError("at most \(maxGrants) sign-ins are kept; revoke one first")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(TokenStore(version: 1, grants: grants))
@@ -106,7 +112,7 @@ func updateTokenStore(_ path: String, _ change: (inout [OAuthGrant]) throws -> V
     }
 }
 
-/// Whether `token` is the access token of a grant for `resource` that has not expired. Every grant is compared,
+/// Whether `token` is the access token of a grant for `resource` and `grantScope` that has not expired. Every grant is compared,
 /// each digest in full, so the time taken says nothing about which one is near.
 func acceptsAccessToken(_ token: String, grants: [OAuthGrant], resource: String, now: Date = Date()) -> Bool {
     let given = Array(tokenDigest(token).utf8)
@@ -116,7 +122,34 @@ func acceptsAccessToken(_ token: String, grants: [OAuthGrant], resource: String,
         let stored = Array(grant.access.sha256.utf8)
         var difference: UInt8 = stored.count == given.count ? 0 : 1
         for index in given.indices where index < stored.count { difference |= given[index] ^ stored[index] }
-        if difference == 0 && grant.resource == resource && grant.access.expiresAt > seconds { accepted = true }
+        if difference == 0 && grant.resource == resource && grant.scope == grantScope && grant.access.expiresAt > seconds {
+            accepted = true
+        }
     }
     return accepted
+}
+
+/// The state folder, with OAuth on whether or not any write is: created owner-only when missing, and refused unless
+/// it is this user's, writable by no one else and without an access control list that lets others in, as
+/// `WriteGuard` requires, since the token store in it says who may call.
+func checkStateFolder(_ stateDir: String) throws {
+    let directory = (stateDir as NSString).expandingTildeInPath
+    do {
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    } catch {
+        throw IrisError("cannot use \(directory) as the state folder: \(error.localizedDescription)")
+    }
+    let descriptor = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard descriptor >= 0 else { throw IrisError("cannot open the state folder \(directory): \(String(cString: strerror(errno)))") }
+    defer { close(descriptor) }
+    try checkFolder(descriptor, directory, "the state folder", forbidden: 0o022, only: "writable by you only", fix: "chmod go-w")
+}
+
+/// What is wrong with the public URL set for the switch's server, in the words that server would stop with; nil
+/// when none is set or it would do.
+func publicURLProblem(_ value: String?) -> String? {
+    guard let value, !value.isEmpty else { return nil }
+    do { _ = try publicOrigin(value) } catch { return "\(error)" }
+    return nil
 }

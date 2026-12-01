@@ -33,6 +33,8 @@ struct RemoteStatus: ParsableCommand {
 
             tokenFile: path (--token-file, or the default); exists; passes, whether a server would accept it; problem, why not, in the words a server would stop with, else null.
 
+            publicURL: value, the public URL the menu bar's Remote access switch passes its server (defaults key remoteAccessPublicURL of app.igdrasil.iris), null when none is set; problem, why the switch's server would not start with it, in its words, else null.
+
             listeners: every iris mcp --http running as you on this Mac, from any copy of iris, [] when none: pid, port, scopeFile (as it was started with, or the default), started, usesThisScopeFile, and current: true when it started after the scope file was last changed, false when the file was changed since, so it still uses what it read at start and must be restarted for the change to take effect; null when it uses another file or the file cannot be read.
 
             Exit 0 whatever the setup holds: a broken setup is in the output. Exit 1 only when the running processes cannot be read.
@@ -48,7 +50,8 @@ struct RemoteStatus: ParsableCommand {
     func run() throws {
         let state = try remoteState(scopePath: ((scopeFile ?? defaultScopeFile) as NSString).expandingTildeInPath,
                                     tokenPath: ((tokenFile ?? defaultTokenFile) as NSString).expandingTildeInPath)
-        let data = try JSONSerialization.data(withJSONObject: statusJSON(state), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        let publicURL = CFPreferencesCopyAppValue(RemoteAccessKey.publicURL as CFString, appDomain as CFString) as? String
+        let data = try JSONSerialization.data(withJSONObject: statusJSON(state, publicURL: publicURL), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         print(String(decoding: data, as: UTF8.self))
     }
 }
@@ -142,10 +145,16 @@ func remoteState(scopePath: String, tokenPath: String) throws -> RemoteState {
         listeners: listeners)
 }
 
+/// The app's defaults domain, read by the command whatever bundle it runs from.
+private let appDomain = "app.igdrasil.iris"
+
 /// The object `iris remote status` prints.
-private func statusJSON(_ state: RemoteState) -> [String: Any] {
-    [
-        "summary": remoteSummary(usable: state.usable, listeners: state.listeners.map { ($0.listener.port, $0.state) }),
+func statusJSON(_ state: RemoteState, publicURL: String? = nil) -> [String: Any] {
+    let problem = publicURLProblem(publicURL)
+    return [
+        "summary": remoteSummary(usable: state.usable, listeners: state.listeners.map { ($0.listener.port, $0.state) })
+            + (problem == nil ? "" : " The public URL set for the Remote access switch has a problem: its server would not start (see publicURL.problem)."),
+        "publicURL": ["value": orNull(publicURL.flatMap { $0.isEmpty ? nil : $0 }), "problem": orNull(problem)],
         "scopeFile": ["path": state.scopePath, "modified": orNull(state.modified.map(iso)), "usable": orNull(state.usable),
                       "problem": orNull(state.problem)],
         "calendar": orNull(state.calendar.map { calendar in
