@@ -72,6 +72,13 @@ struct OAuthGrant: Codable, Equatable {
     var access: Token
     var refresh: Token?
     var id: String? = nil
+    /// The refresh token rotated out last, and when: presented again soon after, it is a retry, not a replay.
+    var previous: Retired? = nil
+
+    struct Retired: Codable, Equatable {
+        var sha256: String
+        var rotatedAt: Int
+    }
 
     /// What makes it the same grant across a change: its access digest changes at each refresh.
     var key: String { id ?? access.sha256 }

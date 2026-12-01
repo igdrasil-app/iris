@@ -17,6 +17,12 @@ let refreshTokenLifetime = 30 * 86400
 let codeLifetime: TimeInterval = 60
 /// A registration with no sign-in that can still be used is removed this long after it was made.
 let unusedClientLifetime = 3600
+/// Never evicted younger than this, so a flood of registrations cannot push out one that is signing in.
+let newClientGrace = 900
+/// Registrations a minute, all callers together: nothing is keyed on a peer, which is always the proxy.
+let registrationsPerMinute = 10
+/// A refresh token just rotated out still rotates once more for this long, for a client whose reply was lost.
+let refreshRetryWindow = 30
 let maxClients = 32
 let maxCodes = 32
 let maxRedirectURIs = 4
@@ -82,6 +88,34 @@ func codeChallenge(_ verifier: String) -> String { base64URL(Data(SHA256.hash(da
 func isResource(_ given: String, of origin: String) -> Bool {
     let expected = protectedResource(origin)
     return given == expected || (given.lowercased() == expected && given.hasSuffix("/mcp"))
+}
+
+/// Byte for byte: Swift's == takes canonically equivalent strings as equal.
+func sameBytes(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+
+/// Whether `given` is the registered redirect URI: the same bytes, or for http to the loopback interface the same
+/// but for the port, which OAuth 2.1 8.4.2 says a native client may pick at the time of the request.
+func redirectMatches(_ given: String, registered: String) -> Bool {
+    if sameBytes(given, registered) { return true }
+    guard let a = loopbackWithoutPort(given), let b = loopbackWithoutPort(registered) else { return false }
+    return sameBytes(a, b)
+}
+
+/// An http loopback URI with its port, if any, taken out; nil for any other.
+private func loopbackWithoutPort(_ uri: String) -> String? {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        let prefix = "http://" + host
+        guard uri.hasPrefix(prefix) else { continue }
+        var rest = uri.utf8.dropFirst(prefix.utf8.count)
+        if rest.first == 0x3A {
+            let digits = rest.dropFirst().prefix(while: { (0x30...0x39).contains($0) })
+            guard !digits.isEmpty else { return nil }
+            rest = rest.dropFirst(1 + digits.count)
+        }
+        guard rest.first.map({ $0 == 0x2F || $0 == 0x3F }) ?? true else { return nil }
+        return prefix + String(decoding: rest, as: UTF8.self)
+    }
+    return nil
 }
 
 /// A redirect URI a client may register: https, or http to the loopback interface (MCP: "MUST be either localhost
@@ -154,9 +188,11 @@ struct AuthorizationCode {
     let challenge: String        // S256
     let resource: String
     let expires: TimeInterval    // system uptime
-    /// Set at the first exchange, whatever its outcome; the grant it made, if it made one.
+    /// Set at the first exchange, whatever its outcome, and cleared only when a store failed before anything was
+    /// issued; the grant it made, if it made one; and whether it came again while the first was still at work.
     var spent = false
     var grant: String?
+    var replayed = false
 }
 
 final class AuthorizationServer {
@@ -165,6 +201,9 @@ final class AuthorizationServer {
     let clientStore: String
     private let lock = NSLock()
     private var codes: [String: AuthorizationCode] = [:]     // by the code's digest
+    private var registrations: [TimeInterval] = []            // uptimes of the last minute's registrations
+    /// For tests only: runs once an exchange has saved its grant, before it looks for a replay.
+    var afterGrantSaved: (() -> Void)?
 
     init(origin: String, tokenStore: String) {
         self.origin = origin
@@ -188,11 +227,16 @@ final class AuthorizationServer {
         }
     }
 
+    /// Clients with a code that has not expired, spent or not: a sign-in under way.
+    private func clientsSigningIn(uptime: TimeInterval) -> Set<String> {
+        lock.withLock { Set(codes.values.filter { $0.expires > uptime }.map(\.client)) }
+    }
+
     // MARK: Registration
 
     /// RFC 7591, for public clients only. Of what a client says about itself, only its redirect URIs and a sanitised
     /// name are kept; anything else it sends is ignored, as RFC 7591 asks.
-    func register(_ body: Data, now: Date = Date()) -> OAuthReply {
+    func register(_ body: Data, now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> OAuthReply {
         guard let text = String(data: body, encoding: .utf8),
               let request = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
             return oauthError("invalid_client_metadata", "the body must be one JSON object")
@@ -216,35 +260,58 @@ final class AuthorizationServer {
                 return oauthError("invalid_client_metadata", "response_types may be code only")
             }
         }
+        let allowed = lock.withLock {
+            registrations = registrations.filter { $0 > uptime - 60 }
+            guard registrations.count < registrationsPerMinute else { return false }
+            registrations.append(uptime)
+            return true
+        }
+        guard allowed else {
+            var reply = oauthError("temporarily_unavailable", "too many registrations in the last minute; try again shortly",
+                                   status: 503)
+            reply.marks = ["register-limit"]
+            return reply
+        }
         let seconds = Int(now.timeIntervalSince1970)
         let client = OAuthClient(id: clientPrefix + randomText(bytes: 16), redirectURIs: uris,
                                  label: activityLabel(request["client_name"]), registeredAt: seconds)
-        // Read without its lock, never holding both.
-        let live: Set<String>
-        do {
-            live = Set(try readTokenStore(tokenStore).filter { $0.isLive(at: seconds) }.map(\.client))
-        } catch {
-            return storeFailure("token-store-failed")
-        }
-        var full = false
+        enum Outcome { case added, full, busy }
+        var outcome = Outcome.added
+        var tokenStoreFailed = false
         do {
             try updateClientStore(clientStore) { clients in
+                // What is live is read under this lock, so a sign-in that completes meanwhile is not missed: a client
+                // with a live grant, or with a code not yet expired (its sign-in under way). The token store is read
+                // without its own lock, never holding both.
+                let granted: [OAuthGrant]
+                do { granted = try readTokenStore(tokenStore) } catch { tokenStoreFailed = true; throw error }
+                let live = Set(granted.filter { $0.isLive(at: seconds) }.map(\.client)).union(clientsSigningIn(uptime: uptime))
                 // A registration with no live grant lasts an hour from when it was made; when the store is full, the
-                // oldest of them goes first, so registrations nobody signs in with never keep the owner's out.
+                // oldest of them goes first, but never one younger than `newClientGrace`.
                 clients.removeAll { !live.contains($0.id) && $0.registeredAt + unusedClientLifetime <= seconds }
-                if clients.count >= maxClients, let oldest = clients.indices.filter({ !live.contains(clients[$0].id) })
-                    .min(by: { clients[$0].registeredAt < clients[$1].registeredAt }) {
-                    clients.remove(at: oldest)
+                if clients.count >= maxClients {
+                    let evictable = clients.indices.filter {
+                        !live.contains(clients[$0].id) && clients[$0].registeredAt + newClientGrace <= seconds
+                    }
+                    if let oldest = evictable.min(by: { clients[$0].registeredAt < clients[$1].registeredAt }) {
+                        clients.remove(at: oldest)
+                    }
                 }
-                guard clients.count < maxClients else { full = true; return }
-                clients.append(client)
+                guard clients.count >= maxClients else { clients.append(client); return }
+                outcome = clients.allSatisfy({ live.contains($0.id) }) ? .full : .busy
             }
         } catch {
-            return storeFailure("client-store-failed")
+            return storeFailure(tokenStoreFailed ? "token-store-failed" : "client-store-failed")
         }
-        if full {
+        switch outcome {
+        case .added: break
+        case .full:
             return oauthError("invalid_client_metadata", "this server keeps at most \(maxClients) clients, all signed in; "
                 + "its owner must remove a sign-in first")
+        case .busy:
+            var reply = oauthError("temporarily_unavailable", "too many clients registered recently; try again later", status: 503)
+            reply.marks = ["register-limit"]
+            return reply
         }
         var registered: [String: Any] = [
             "client_id": client.id, "client_id_issued_at": seconds, "redirect_uris": uris,
@@ -264,7 +331,7 @@ final class AuthorizationServer {
         if let header = authorization.first {
             var reply = oauthError("invalid_client", "only public clients are served: send client_id, no Authorization header",
                                    status: 401)
-            reply.challenge = header.lowercased().hasPrefix("bearer ") ? "Bearer" : "Basic"
+            reply.challenge = header.lowercased().hasPrefix("bearer ") ? #"Bearer realm="iris""# : #"Basic realm="iris""#
             return reply
         }
         guard let form = parseForm(body) else {
@@ -289,16 +356,13 @@ final class AuthorizationServer {
         }
         guard let found else { return oauthError("invalid_grant", "the code is not valid") }
         if found.spent {
-            // A second use: RFC 6749 asks that the grant the first one made be revoked.
-            guard let grant = found.grant else { return oauthError("invalid_grant", "the code is not valid") }
-            do {
-                try updateTokenStore(tokenStore) { $0.removeAll { $0.id == grant } }
-            } catch {
-                return storeFailure("token-store-failed")
+            // A second use: RFC 6749 asks that the grant the first one made be revoked. While the first is still at
+            // work, it is told, and revokes its grant once saved.
+            guard let grant = found.grant else {
+                lock.withLock { codes[digest]?.replayed = true }
+                return oauthError("invalid_grant", "the code is not valid")
             }
-            var reply = oauthError("invalid_grant", "the code was used before; the sign-in it made is revoked")
-            reply.marks = ["grant-revoked"]
-            return reply
+            return revoke(grant, "the code was used before; the sign-in it made is revoked")
         }
         guard found.expires > uptime, found.resource == protectedResource(origin) else {
             return oauthError("invalid_grant", "the code is not valid")
@@ -315,10 +379,23 @@ final class AuthorizationServer {
         let unreserved = verifier.utf8.allSatisfy {
             (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || "-._~".utf8.contains($0)
         }
-        guard client == found.client, redirectURI == found.redirectURI, (43...128).contains(verifier.utf8.count), unreserved,
-              sameSecret(codeChallenge(verifier), found.challenge) else {
+        guard sameBytes(client, found.client), redirectMatches(redirectURI, registered: found.redirectURI),
+              (43...128).contains(verifier.utf8.count), unreserved, sameSecret(codeChallenge(verifier), found.challenge) else {
             return oauthError("invalid_grant", "the code is not valid for this client, redirect URI and code verifier")
         }
+        // Nothing is issued yet: when a store cannot be read or saved, the code is good again, so the 503's "try
+        // again" can work. Never once a grant is saved, nor after a second use came.
+        func failed(_ mark: String) -> OAuthReply {
+            lock.withLock { if codes[digest]?.replayed == false { codes[digest]?.spent = false } }
+            return storeFailure(mark)
+        }
+        let registered: Bool
+        do {
+            registered = try readClientStore(clientStore).contains { sameBytes($0.id, client) }
+        } catch {
+            return failed("client-store-failed")
+        }
+        guard registered else { return oauthError("invalid_grant", "the client is no longer registered") }
         let seconds = Int(now.timeIntervalSince1970)
         let id = randomText(bytes: 16)
         let access = accessTokenPrefix + randomText(bytes: 32)
@@ -334,13 +411,29 @@ final class AuthorizationServer {
                 grants.append(grant)
             }
         } catch {
-            return storeFailure("token-store-failed")
+            return failed("token-store-failed")
         }
         if full {
             return oauthError("invalid_grant", "this server keeps at most \(maxGrants) sign-ins; its owner must remove one first")
         }
-        lock.withLock { codes[digest]?.grant = id }
+        afterGrantSaved?()
+        let replayed = lock.withLock {
+            codes[digest]?.grant = id
+            return codes[digest]?.replayed == true
+        }
+        if replayed { return revoke(id, "the code was used twice at once; the sign-in it made is revoked") }
         return issued(access, refresh, mark: "grant-issued")
+    }
+
+    private func revoke(_ grant: String, _ description: String) -> OAuthReply {
+        do {
+            try updateTokenStore(tokenStore) { $0.removeAll { $0.id == grant } }
+        } catch {
+            return storeFailure("token-store-failed")
+        }
+        var reply = oauthError("invalid_grant", description)
+        reply.marks = ["grant-revoked"]
+        return reply
     }
 
     private func refresh(_ form: [String: String], now: Date) -> OAuthReply {
@@ -354,24 +447,43 @@ final class AuthorizationServer {
             return oauthError("invalid_target", "resource must be this server's MCP endpoint")
         }
         guard let id = refreshTokenGrant(token) else { return oauthError("invalid_grant", "the refresh token is not valid") }
+        // Looked up without the lock first, so refresh tokens made up with no real grant behind them never take it.
+        do {
+            guard try readTokenStore(tokenStore).contains(where: { $0.id == id }) else {
+                return oauthError("invalid_grant", "the refresh token is not valid")
+            }
+        } catch {
+            return storeFailure("token-store-failed")
+        }
         let seconds = Int(now.timeIntervalSince1970)
+        let digest = tokenDigest(token)
         enum Outcome { case invalid, reused, issued(String, String) }
         var outcome = Outcome.invalid
         do {
             try updateTokenStore(tokenStore) { grants in
                 guard let index = grants.firstIndex(where: { $0.id == id }) else { return }
                 let grant = grants[index]
-                guard let current = grant.refresh, sameSecret(tokenDigest(token), current.sha256) else {
-                    // It names this grant but is not its refresh token: one rotated out, presented again (OAuth 2.1
-                    // 4.3.1). Whoever sent it, the grant ends.
+                guard let current = grant.refresh else { return }
+                let isCurrent = sameSecret(digest, current.sha256)
+                // OAuth 2.1 4.3.1: a rotated-out refresh token presented again ends the grant, since it means the token
+                // was taken. One exception, for a client whose reply was lost and that retries: the token rotated out
+                // last, within `refreshRetryWindow` seconds of that rotation, rotates once more, and the pair it had
+                // issued, never seen by its client, ends. Replay is still detected: if a thief retried first, the
+                // client's next refresh presents the token this just ended, and that ends the grant. Once the new
+                // token has been used, the old one is no longer the last rotated out, and ends the grant as before.
+                let isRetry = !isCurrent && grant.previous.map {
+                    sameSecret(digest, $0.sha256) && seconds >= $0.rotatedAt && seconds - $0.rotatedAt <= refreshRetryWindow
+                } == true
+                guard isCurrent || isRetry else {
                     grants.remove(at: index)
                     outcome = .reused
                     return
                 }
-                guard grant.client == client, current.expiresAt > seconds, grant.issuedAt <= seconds + issuedSlack,
+                guard sameBytes(grant.client, client), current.expiresAt > seconds, grant.issuedAt <= seconds + issuedSlack,
                       grant.resource == protectedResource(origin), grant.scope == grantScope else { return }
                 let access = accessTokenPrefix + randomText(bytes: 32)
                 let refresh = refreshToken(grant: id)
+                if isCurrent { grants[index].previous = .init(sha256: current.sha256, rotatedAt: seconds) }
                 grants[index].access = .init(sha256: tokenDigest(access), expiresAt: seconds + accessTokenLifetime)
                 grants[index].refresh = .init(sha256: tokenDigest(refresh), expiresAt: seconds + refreshTokenLifetime)
                 grants[index].issuedAt = seconds

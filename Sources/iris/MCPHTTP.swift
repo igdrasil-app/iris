@@ -228,7 +228,7 @@ func readPrivateFile(_ path: String, noun: String, recipe: String, limit: Int, f
     guard info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
         throw IrisError("\(path) must be yours and readable by you only: chmod 600 \"\(path)\"")
     }
-    if oneName && info.st_nlink != 1 { throw IrisError("\(path) has another name (a hard link); remove that one") }
+    if oneName && hasSecondName(info.st_nlink) { throw IrisError("\(path) has another name (a hard link); remove that one") }
     // An extended ACL can let others read a file whatever its mode. No ACL is nil with ENOENT.
     errno = 0
     if let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) {
@@ -241,6 +241,10 @@ func readPrivateFile(_ path: String, noun: String, recipe: String, limit: Int, f
     }
     return try file.readToEnd() ?? Data()
 }
+
+/// More than one link. None is a file renamed over or removed while it was being opened, which a reader of the old
+/// store may well see; refusing that would answer 503 for nothing.
+func hasSecondName(_ links: nlink_t) -> Bool { links > 1 }
 
 final class HTTPServer {
     let token: String
@@ -366,7 +370,8 @@ final class HTTPServer {
             }
         }
         // Until the head is whole and parsed its token cannot be seen, so the refusals above and this
-        // 400 are the only answers given without one, but for the metadata with OAuth on (`gate`).
+        // 400 are the only answers given without one, but, with OAuth on, the two metadata documents and
+        // /register and /token (`gate`).
         guard let headEnd, let head = parseHead(Array(buffer[..<headEnd.lowerBound])) else { return Reply(status: 400) }
         entry.httpMethod = label(head.method, among: httpMethods)
 
@@ -413,6 +418,12 @@ final class HTTPServer {
         case .refuse(let status):
             guard let oauth else { return .reply(Reply(status: status)) }
             let path = head.target.prefix(while: { $0 != "?" })
+            // The authorization server's endpoints refuse a request's form in OAuth's words, in fixed text.
+            if path == registerPath || path == tokenPath, let description = endpointRefusals[status] {
+                var reply = json(status, oauthError("invalid_request", description).body)
+                reply.noStore = true
+                return .reply(reply)
+            }
             let isMetadata = path == metadataPath || path == authorizationMetadataPath
             return .reply(Reply(status: status, challenge: oauthChallenge(oauth.origin, presented: false),
                                 allow: isMetadata ? "GET" : "POST"))
@@ -564,6 +575,14 @@ private func decodedName(_ value: String) -> String? {
     return String(data: data, encoding: .utf8)
 }
 
+/// What /register and /token say when the gate refuses a request's form.
+private let endpointRefusals = [
+    400: "the body must have one Content-Length and no Transfer-Encoding",
+    403: "this endpoint is not for browsers: send no Origin header",
+    413: "the body must be at most \(maxOAuthBody) bytes",
+    415: "/register takes application/json and /token application/x-www-form-urlencoded",
+]
+
 private let reasons = [
     200: "OK", 201: "Created", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
     405: "Method Not Allowed", 406: "Not Acceptable", 408: "Request Timeout", 413: "Content Too Large",
@@ -606,7 +625,7 @@ struct LogEntry {
     /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, refusal-limit, times-failed,
     /// refunded, refund-failed, record-failed; token-store-failed, when the OAuth token store could not be read or
     /// saved, and client-store-failed for the client store; and the authorization server's oauth-register,
-    /// oauth-token, client-registered, grant-issued, grant-refreshed and grant-revoked.
+    /// oauth-token, client-registered, register-limit, grant-issued, grant-refreshed and grant-revoked.
     var marks: [String] = []
 }
 
