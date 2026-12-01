@@ -3,7 +3,8 @@ import Foundation
 
 // `iris mcp --http --public-url` as its own OAuth authorization server: the RFC 8414 metadata, client registration
 // (RFC 7591), and the token endpoint, for public clients with PKCE. Authorization codes are made only by
-// `mintCode`, which /authorize will call once the owner approves a sign-in; nothing else makes one.
+// `mintCode`, which /authorize (OAuthAuthorize.swift) calls once the owner's pairing code was entered; nothing else
+// makes one.
 
 /// RFC 8414 for an issuer with no path: the origin itself, which is also where clients of MCP 2025-03-26 look.
 let authorizationMetadataPath = "/.well-known/oauth-authorization-server"
@@ -50,7 +51,8 @@ func authorizationMetadata(_ origin: String) -> [String: Any] {
      "response_types_supported": ["code"],
      "grant_types_supported": ["authorization_code", "refresh_token"],
      "code_challenge_methods_supported": ["S256"],
-     "token_endpoint_auth_methods_supported": ["none"]]
+     "token_endpoint_auth_methods_supported": ["none"],
+     "authorization_response_iss_parameter_supported": true]
 }
 
 /// `bytes` random bytes in base64url without padding: 16 give 22 characters, 32 give 43.
@@ -64,7 +66,7 @@ func base64URL(_ data: Data) -> String {
         .replacingOccurrences(of: "=", with: "")
 }
 
-private func isBase64URL(_ text: Substring) -> Bool {
+func isBase64URL(_ text: Substring) -> Bool {
     text.utf8.allSatisfy { (0x41...0x5A).contains($0) || (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2D || $0 == 0x5F }
 }
 
@@ -206,6 +208,7 @@ final class AuthorizationServer {
     let origin: String
     let tokenStore: String
     let clientStore: String
+    let pairingFile: String
     private let lock = NSLock()
     private var codes: [String: AuthorizationCode] = [:]     // by the code's digest
     private var registrations: [TimeInterval] = []            // uptimes of the last minute's registrations
@@ -215,11 +218,13 @@ final class AuthorizationServer {
     init(origin: String, tokenStore: String) {
         self.origin = origin
         self.tokenStore = tokenStore
-        clientStore = (tokenStore as NSString).deletingLastPathComponent + "/" + clientStoreName
+        let folder = (tokenStore as NSString).deletingLastPathComponent
+        clientStore = folder + "/" + clientStoreName
+        pairingFile = folder + "/" + pairingFileName
     }
 
     /// A new code for an approved sign-in, or nil when `maxCodes` are waiting or the challenge is not an S256 one.
-    /// The caller has checked the client, its redirect URI and the resource. Only /authorize calls this.
+    /// The caller has checked the client, its redirect URI, the resource and the pairing code. Only /authorize calls this.
     func mintCode(client: String, redirectURI: String, challenge: String, resource: String,
                   uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
         guard challenge.utf8.count == 43, isBase64URL(Substring(challenge)) else { return nil }
@@ -247,6 +252,17 @@ final class AuthorizationServer {
     /// RFC 7591, for public clients only. Of what a client says about itself, only its redirect URIs and a sanitised
     /// name are kept; anything else it sends is ignored, as RFC 7591 asks.
     func register(_ body: Data, now: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> OAuthReply {
+        // Only while the owner's pairing window is open: before the body is read, a store written or a slot taken.
+        do {
+            guard try readPairingWindow(pairingFile)?.isOpen(at: Int(now.timeIntervalSince1970)) == true else {
+                var reply = oauthError("access_denied", "registration is open only while the owner has opened a pairing "
+                    + "window on the Mac (iris remote connect); open one there, then add the connector", status: 403)
+                reply.marks = ["register-closed"]
+                return reply
+            }
+        } catch {
+            return storeFailure("pairing-failed")
+        }
         guard let text = String(data: body, encoding: .utf8),
               let request = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
             return oauthError("invalid_client_metadata", "the body must be one JSON object")

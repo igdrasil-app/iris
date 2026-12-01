@@ -370,8 +370,8 @@ final class HTTPServer {
             }
         }
         // Until the head is whole and parsed its token cannot be seen, so the refusals above and this
-        // 400 are the only answers given without one, but, with OAuth on, the two metadata documents and
-        // /register and /token (`gate`).
+        // 400 are the only answers given without one, but, with OAuth on, the two metadata documents,
+        // /register, /token and /authorize (`gate`).
         guard let headEnd, let head = parseHead(Array(buffer[..<headEnd.lowerBound])) else { return Reply(status: 400) }
         entry.httpMethod = label(head.method, among: httpMethods)
 
@@ -408,7 +408,7 @@ final class HTTPServer {
                 acceptsAccessToken(given, grants: try readTokenStore(oauth.store), resource: protectedResource(oauth.origin))
             }
         }
-        switch gate(head, token: token, accessToken: accessToken) {
+        switch gate(head, token: token, accessToken: accessToken, origin: oauth?.origin) {
         case .refuse(status: 503):
             // The gate's one 503: the token store could not be read. Not a 401, so a client keeps a token that
             // may well be good.
@@ -418,6 +418,13 @@ final class HTTPServer {
         case .refuse(let status):
             guard let oauth else { return .reply(Reply(status: status)) }
             let path = head.target.prefix(while: { $0 != "?" })
+            // The sign-in page's refusals are pages too, with its headers.
+            if path == authorizePath {
+                var reply = pageReply(errorPage(.refused(status)))
+                reply.allow = "GET, POST"
+                entry.marks.append("oauth-authorize")
+                return .reply(reply)
+            }
             // The authorization server's endpoints refuse a request's form in OAuth's words, in fixed text.
             if path == registerPath || path == tokenPath, let description = endpointRefusals[status] {
                 var reply = json(status, oauthError("invalid_request", description).body)
@@ -444,6 +451,14 @@ final class HTTPServer {
     /// endpoint and what was done, in fixed words, never what was sent or returned.
     func answerOAuth(_ endpoint: OAuthEndpoint, _ body: Data, _ head: RequestHead, _ entry: inout LogEntry) -> Reply {
         guard let authorization else { return Reply(status: 404) }
+        if endpoint == .authorize {
+            // A GET's parameters are its query; a POST's, the form it sends, whatever its target's query.
+            let query = head.target.firstIndex(of: "?").map { head.target[head.target.index(after: $0)...] } ?? ""
+            let submitted = head.method == "POST"
+            let answered = authorization.authorize(parseForm(submitted ? body : Data(query.utf8)), submitted: submitted)
+            entry.marks += ["oauth-authorize"] + answered.marks
+            return pageReply(answered)
+        }
         let answered = endpoint == .register ? authorization.register(body)
             : authorization.token(body, authorization: head.values("authorization"))
         entry.marks += [endpoint == .register ? "oauth-register" : "oauth-token"] + answered.marks
@@ -575,6 +590,17 @@ private func decodedName(_ value: String) -> String? {
     return String(data: data, encoding: .utf8)
 }
 
+/// /authorize's answer as HTTP: a page with its headers, or a 302.
+func pageReply(_ reply: AuthorizeReply) -> Reply {
+    switch reply.answer {
+    case .page(let status, let html, let formTarget):
+        return Reply(status: status, body: Data(html.utf8), contentType: "text/html; charset=utf-8",
+                     headers: pageHeaders(formTarget: formTarget))
+    case .redirect(let location):
+        return Reply(status: 302, headers: [("Location", location)] + redirectHeaders)
+    }
+}
+
 /// What /register and /token say when the gate refuses a request's form.
 private let endpointRefusals = [
     400: "the body must have one Content-Length and no Transfer-Encoding",
@@ -584,7 +610,7 @@ private let endpointRefusals = [
 ]
 
 private let reasons = [
-    200: "OK", 201: "Created", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+    200: "OK", 201: "Created", 202: "Accepted", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
     405: "Method Not Allowed", 406: "Not Acceptable", 408: "Request Timeout", 413: "Content Too Large",
     415: "Unsupported Media Type", 417: "Expectation Failed", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 503: "Service Unavailable",
 ]
@@ -597,12 +623,15 @@ struct Reply {
     var challenge = "Bearer"             // the WWW-Authenticate of a 401
     var allow = "POST"                   // the Allow of a 405
     var noStore = false                  // the authorization server's replies: Cache-Control: no-store
+    var contentType = "application/json"
+    var headers: [(String, String)] = [] // /authorize's: its page's or its redirect's
 
     var encoded: Data {
         var head = "HTTP/1.1 \(status) \(reasons[status] ?? "")\r\n"
-        if body != nil { head += "Content-Type: application/json\r\n" }
+        if body != nil { head += "Content-Type: \(contentType)\r\n" }
         head += "Content-Length: \(body?.count ?? 0)\r\n"
         if noStore { head += "Cache-Control: no-store\r\n" }
+        for (name, value) in headers { head += "\(name): \(value)\r\n" }
         if status == 401 { head += "WWW-Authenticate: \(challenge)\r\n" }
         if status == 405 { head += "Allow: \(allow)\r\n" }
         head += "Connection: close\r\n\r\n"
@@ -625,7 +654,9 @@ struct LogEntry {
     /// Fixed words for what the write guards did: write-busy, span-refused, write-limit, refusal-limit, times-failed,
     /// refunded, refund-failed, record-failed; token-store-failed, when the OAuth token store could not be read or
     /// saved, and client-store-failed for the client store; and the authorization server's oauth-register,
-    /// oauth-token, client-registered, register-limit, grant-issued, grant-refreshed and grant-revoked.
+    /// oauth-token, client-registered, register-limit, register-closed, grant-issued, grant-refreshed and grant-revoked;
+    /// and the sign-in page's oauth-authorize, authorize-page, authorize-error, authorize-refused (an error sent back to
+    /// the client, followed by its OAuth error code), authorize-cancelled, pairing-wrong, pairing-closed, pairing-failed, code-limit and code-issued.
     var marks: [String] = []
 }
 

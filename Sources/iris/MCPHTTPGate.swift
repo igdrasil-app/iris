@@ -71,6 +71,7 @@ enum Gate: Equatable {
 enum OAuthEndpoint: Equatable {
     case register
     case token
+    case authorize
 
     var contentType: String { self == .register ? "application/json" : "application/x-www-form-urlencoded" }
 }
@@ -80,8 +81,10 @@ enum OAuthEndpoint: Equatable {
 /// wrong. The honest exceptions: a head `parseHead` refuses is answered 400 before its token is seen, and with
 /// OAuth on (`accessToken` given: whether a bearer token, not the static one, is a valid access token; it throws
 /// when the token store cannot be read, answered 503) the two metadata paths are answered without one, to a GET
-/// with no Origin and no body only, and /register and /token are, to a POST with no Origin and a small body only.
-func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> Bool)? = nil) -> Gate {
+/// with no Origin and no body only, and /register and /token are, to a POST with no Origin and a small body only;
+/// with `origin` given too, /authorize is, to a GET with no Origin and no body, or a POST of a small form whose Origin
+/// is `origin` exactly.
+func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> Bool)? = nil, origin: String? = nil) -> Gate {
     let path = head.target.prefix(while: { $0 != "?" })
     if accessToken != nil && (path == metadataPath || path == authorizationMetadataPath) {
         guard head.values("origin").isEmpty else { return .refuse(status: 403) }
@@ -92,6 +95,35 @@ func gate(_ head: RequestHead, token: String, accessToken: ((String) throws -> B
             return .refuse(status: 400)
         }
         return path == metadataPath ? .metadata : .authorizationMetadata
+    }
+    if accessToken != nil, let origin, path == authorizePath {
+        // The one path for browsers. GET is the navigation the client starts, which sends no Origin (Fetch sends one
+        // only on other methods, or for CORS, which this endpoint must not support). POST is the page's own form, and
+        // must come from the public origin itself: no Origin, null or another is a request this page did not send.
+        let origins = head.values("origin")
+        switch head.method {
+        case "GET":
+            guard origins.isEmpty else { return .refuse(status: 403) }
+            guard head.values("expect").isEmpty else { return .refuse(status: 417) }
+            let lengths = head.values("content-length")
+            guard head.values("transfer-encoding").isEmpty, lengths.allSatisfy({ $0 == "0" }), lengths.count <= 1 else {
+                return .refuse(status: 400)
+            }
+            return .oauth(.authorize, bodyLength: 0)
+        case "POST":
+            guard origins.count == 1, sameBytes(origins[0], origin) else { return .refuse(status: 403) }
+            guard head.values("expect").isEmpty else { return .refuse(status: 417) }
+            let types = head.values("content-type")
+            guard types.count == 1, types[0].split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespaces).lowercased() == OAuthEndpoint.authorize.contentType else {
+                return .refuse(status: 415)
+            }
+            let framed = framing(head, limit: maxOAuthBody)
+            guard case .accept(let length) = framed else { return framed }
+            return .oauth(.authorize, bodyLength: length)
+        default:
+            return .refuse(status: 405)
+        }
     }
     if accessToken != nil, let endpoint = [registerPath: OAuthEndpoint.register, tokenPath: .token][String(path)] {
         // Called server to server, never from a page: a browser's request is refused.

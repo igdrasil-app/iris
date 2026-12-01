@@ -8,9 +8,9 @@ import Foundation
 struct RemoteCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "remote",
-        abstract: "See what a remote assistant may do through iris mcp --http on this Mac.",
-        discussion: "For you at this Mac, not for agents: it is not an MCP tool, over stdio or HTTP. See iris help remote status.",
-        subcommands: [RemoteStatus.self]
+        abstract: "See what a remote assistant may do through iris mcp --http on this Mac, and open the window in which one signs in.",
+        discussion: "For you at this Mac, not for agents: it is not an MCP tool, over stdio or HTTP. See iris help remote status and iris help remote connect.",
+        subcommands: [RemoteStatus.self, RemoteConnect.self]
     )
 }
 
@@ -28,6 +28,8 @@ struct RemoteStatus: ParsableCommand {
             calendar, notes, reminders, contacts: what the scope file allows in each app, null when the file cannot be read as a scope file. access is none, read, or read and write. calendars, folders or lists is "all", or the names of those in scope as they are called now (an entry written as an id shows the current name), null when they could not be looked up; count is how many, null for "all". A file without lists allows no reminders. Contacts are shared whole: access read with contacts "all", read and write with "contactWrites": true as well, or none with contacts [] and count 0, without looking anything up, so Contacts access is not checked here. Calendar also has eventsWithOtherPeople: whether events that have anyone but you on them can be changed and deleted ("sharedEvents": true). With "writes": true and calendars [], calendar access is none, though the write tools are still offered and find nothing.
 
             writesPerHour: null when no write is on; else limit, the write calls allowed in any rolling hour, and counts, which writes share it.
+
+            pairing: open, whether a window opened with iris remote connect is open now in the state folder (--state-dir, or the default), so that an assistant can sign in; closesAt, when it closes, null when none is open; problem, why the pairing file cannot be read (open is then null), else null. Never the code.
 
             tools: the tools a server started now with this scope file would offer, as its ready line lists them; null when it would not start.
 
@@ -50,7 +52,7 @@ struct RemoteStatus: ParsableCommand {
     @Option(help: "A public URL to check in place of the one the switch passes (remoteAccessPublicURL).")
     var publicURL: String?
 
-    @Option(help: "The state folder to check with a public URL. Default: ~/Library/Application Support/Iris, as iris mcp --http.")
+    @Option(help: "The state folder to check with a public URL, and to look for a pairing window in. Default: ~/Library/Application Support/Iris, as iris mcp --http.")
     var stateDir: String?
 
     func run() throws {
@@ -174,6 +176,7 @@ func statusJSON(_ state: RemoteState, publicURL: Any? = nil, stateDir: String = 
         "reminders": orNull(state.reminders.map { appEntry("lists", $0) }),
         "contacts": orNull(state.contacts.map { appEntry("contacts", $0) }),
         "writesPerHour": orNull(state.writesCounted.map { ["limit": writesPerHour, "counts": $0] }),
+        "pairing": pairingStatus(pairingPath(stateDir)),
         "tools": orNull(state.tools),
         "tokenFile": ["path": state.tokenPath, "exists": state.tokenExists,
                       "passes": state.tokenProblem == nil, "problem": orNull(state.tokenProblem)],
@@ -183,6 +186,18 @@ func statusJSON(_ state: RemoteState, publicURL: Any? = nil, stateDir: String = 
              "current": orNull(use == .current ? true : use == .changed ? false : nil)]
         },
     ]
+}
+
+/// Whether a pairing window (`iris remote connect`) is open, and until when; never the code. Read without its lock.
+func pairingStatus(_ path: String, now: Date = Date()) -> [String: Any] {
+    do {
+        let window = try readPairingWindow(path)
+        let open = window?.isOpen(at: Int(now.timeIntervalSince1970)) == true
+        return ["open": open, "closesAt": orNull(open ? window.map { iso(Date(timeIntervalSince1970: TimeInterval($0.expiresAt))) } : nil),
+                "problem": NSNull()]
+    } catch {
+        return ["open": NSNull(), "closesAt": NSNull(), "problem": "\(error)"]
+    }
 }
 
 /// What the scope file allows in one app: none when it names none of the kind (no lists key names no
