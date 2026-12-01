@@ -59,10 +59,22 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     }
     private var timer: Timer?
     private var contactsTicks = TickCount()
+    // The assistants signed in with OAuth, as last read; and the pairing window, Disconnect and their store files,
+    // changed one at a time and never on the main thread.
+    private var assistants = AssistantsAnswer.off
+    private lazy var assistantsCheck = BackgroundCheck(compute: {
+        readAssistants(setting: UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL))
+    }) { [weak self] in self?.show(assistants: $0) }
+    private let storeWork = DispatchQueue(label: "app.igdrasil.iris.oauth-stores")
+    private lazy var addressWindow = AddressWindow { [weak self] in self?.setPublicAddress($0) }
+    private lazy var connectWindow = ConnectWindow(stop: { [weak self] in self?.stopPairing() }) {
+        [weak self] in self?.assistantsCheck.start()
+    }
 
     override init() {
         super.init()
         NSApplication.shared.delegate = self
+        NSApplication.shared.mainMenu = editMainMenu()
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
@@ -116,6 +128,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         shown?.show(shares: [ScopeKind.calendars, .lists, .folders, .contacts].map { kind in
             shareMenu(kind, scopeFile, shareSource(kind, permissions, listed[kind]), remembered: remembered[kind])
         }, sharedEvents: sharedEventsEntry(scopeFile))
+        shown?.show(assistants: server.isOn ? assistants : .off)
+    }
+
+    private func show(assistants answer: AssistantsAnswer) {
+        assistants = answer
+        showMenu()
     }
 
     // A listing that failed keeps the last one.
@@ -210,6 +228,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         shown = items
         showMenu()
         remoteCheck.start()
+        assistantsCheck.start()
         listings.forEach { $0.start() }
     }
 
@@ -398,6 +417,75 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
             }
         } catch {
             showError(error)
+        }
+    }
+
+    func showPublicAddress() {
+        addressWindow.show(current: (try? publicURLSetting(UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL))) ?? nil)
+    }
+
+    /// Saved, or removed for none; the switch's server is started again to take it, as after a tick.
+    private func setPublicAddress(_ address: String?) {
+        let defaults = UserDefaults.standard
+        let current = defaults.object(forKey: RemoteAccessKey.publicURL)
+        if address == nil ? current == nil : address == current as? String { return }
+        if let address { defaults.set(address, forKey: RemoteAccessKey.publicURL) } else {
+            defaults.removeObject(forKey: RemoteAccessKey.publicURL)
+        }
+        server.restart()
+        remoteCheck.start()
+        assistantsCheck.start()
+    }
+
+    func chooseAssistant(_ sender: NSMenuItem) {
+        switch sender.representedObject as? AssistantAction {
+        case .connect: connectAssistant()
+        case .disconnect(let row): confirmDisconnect(row)
+        case .problem(let text): showProblem("Couldn't read the connected assistants", text)
+        case nil: break
+        }
+    }
+
+    /// Runs `work` on the stores' queue, after any before it, and `done` with its result on the main thread.
+    private func onStores<T>(_ work: @escaping @Sendable () throws -> T, done: @escaping @MainActor (Result<T, Error>) -> Void) {
+        storeWork.async {
+            let result = Result { try work() }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(result) } }
+        }
+    }
+
+    /// Opens a pairing window, replacing any, as `iris remote connect` does, and shows its code.
+    private func connectAssistant() {
+        guard let origin = (try? publicURLSetting(UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL))) ?? nil else { return }
+        onStores({
+            try checkStateFolder(defaultStateDir)
+            return try openPairingWindow(pairingPath(defaultStateDir))
+        }) { [weak self] result in
+            switch result {
+            case .success(let window): self?.connectWindow.show(code: window.code, closesAt: window.expiresAt, origin: origin)
+            case .failure(let error): self?.showProblem("Couldn't open a window to connect an assistant", "\(error)")
+            }
+        }
+    }
+
+    private func stopPairing() {
+        onStores({ try closePairingWindow(pairingPath(defaultStateDir)) }) { [weak self] result in
+            if case .failure(let error) = result { self?.showProblem("Couldn't close the window", "\(error)") }
+        }
+    }
+
+    private func confirmDisconnect(_ row: AssistantRow) {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = "Disconnect \(assistantWords(row).title)?"
+        alert.informativeText = "It will need to sign in again."
+        alert.addButton(withTitle: "Disconnect")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let store = (defaultStateDir as NSString).expandingTildeInPath + "/" + tokenStoreName
+        onStores({ try disconnectAssistant(row.key, tokenStore: store) }) { [weak self] result in
+            if case .failure(let error) = result { self?.showProblem("Couldn't disconnect the assistant", "\(error)") }
+            self?.assistantsCheck.start()
         }
     }
 
@@ -898,6 +986,43 @@ func remoteStatusLine(_ remote: RemoteAnswer, _ server: RemoteServerStatus, acti
     func toggleRemoteAccess(_ sender: MenuSwitch)
     func showRemoteFailure()
     func toggleOpenAtLogin()
+    func chooseAssistant(_ sender: NSMenuItem)
+    func showPublicAddress()
+}
+
+enum AssistantAction: Equatable {
+    case connect
+    case disconnect(AssistantRow)
+    case problem(String)
+}
+
+/// The items of the assistants: one per assistant signed in, each with Disconnect…, or the problem reading them, then
+/// Connect an Assistant…. Nothing while OAuth is off; nothing for none signed in but Connect.
+@MainActor
+func assistantItems(_ answer: AssistantsAnswer, stop: CGFloat, target: MenuActions) -> [NSMenuItem] {
+    func item(_ title: String, _ action: AssistantAction) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: #selector(MenuActions.chooseAssistant), keyEquivalent: "")
+        item.target = target
+        item.representedObject = action
+        return item
+    }
+    let rows: [NSMenuItem]
+    switch answer {
+    case .off: return []
+    case .unreadable(let problem): rows = [item("Couldn't Read Connected Assistants…", .problem(problem))]
+    case .rows(let found):
+        rows = found.map { row in
+            let words = assistantWords(row)
+            let shown = NSMenuItem(title: words.title, action: nil, keyEquivalent: "")
+            shown.attributedTitle = rowTitle(words.title, words.detail, stop: stop)
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            submenu.addItem(item("Disconnect…", .disconnect(row)))
+            shown.submenu = submenu
+            return shown
+        }
+    }
+    return rows + [item("Connect an Assistant…", .connect)]
 }
 
 /// The items that show a model, made at each opening and changed in place while the menu is open, so the
@@ -913,6 +1038,9 @@ final class MenuItems {
     let shares: [NSMenu]       // the rows' submenus, Calendar, Reminders, Notes and Contacts
     let which: [NSMenuItem]    // in each, the line that opens its items
     let itemMenus: [NSMenu]    // and the items
+    let assistantsEnd = NSMenuItem.separator()  // after the assistants, hidden with them
+    private var assistants: [NSMenuItem] = []
+    private var assistantsShown: AssistantsAnswer?
     private let target: MenuActions
     private var shown: MenuModel?
     private var sharesShown: [ShareMenu]?
@@ -966,6 +1094,17 @@ final class MenuItems {
             item.submenu = row.action == nil ? shares[index] : nil
         }
         notesAccess.isHidden = !model.offersNotesAccess
+    }
+
+    /// The assistants' items, made again only when what they show changes, just before `assistantsEnd`.
+    func show(assistants answer: AssistantsAnswer) {
+        guard answer != assistantsShown, let menu = assistantsEnd.menu else { return }
+        assistantsShown = answer
+        assistants.forEach(menu.removeItem)
+        assistants = assistantItems(answer, stop: max(menuWidth, headerView.frame.width) - rowTitleEnd(), target: target)
+        let at = menu.index(of: assistantsEnd)
+        for (offset, item) in assistants.enumerated() { menu.insertItem(item, at: at + offset) }
+        assistantsEnd.isHidden = assistants.isEmpty
     }
 
     /// The rows' submenus: the choices (Contacts' can hold a separator), then a separator and the items line, both
@@ -1076,6 +1215,8 @@ func fill(_ menu: NSMenu, with items: MenuItems, version: String?, openAtLogin: 
     menu.addItem(.separator())
     items.rows.forEach(menu.addItem)
     menu.addItem(.separator())
+    items.assistantsEnd.isHidden = true
+    menu.addItem(items.assistantsEnd)
 
     let settings = NSMenu()
     settings.addItem(withTitle: "Iris \(version ?? "unknown")", action: nil, keyEquivalent: "")
@@ -1086,6 +1227,9 @@ func fill(_ menu: NSMenu, with items: MenuItems, version: String?, openAtLogin: 
     login.target = target
     login.state = openAtLogin
     settings.addItem(login)
+    let address = NSMenuItem(title: "Public Address…", action: #selector(MenuActions.showPublicAddress), keyEquivalent: "")
+    address.target = target
+    settings.addItem(address)
     settings.addItem(items.notesAccess)
     settings.addItem(.separator())
     settings.addItem(items.sharedEvents)

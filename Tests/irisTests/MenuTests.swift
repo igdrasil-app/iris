@@ -238,6 +238,9 @@ final class MenuTests: XCTestCase {
         func toggleRemoteAccess(_ sender: MenuSwitch) { switched.append(sender.state) }
         func showRemoteFailure() { failuresShown += 1 }
         func toggleOpenAtLogin() {}
+        var assistantActions: [AssistantAction] = []
+        func chooseAssistant(_ sender: NSMenuItem) { assistantActions.append(sender.representedObject as! AssistantAction) }
+        func showPublicAddress() {}
     }
 
     private func labels(_ view: NSView) -> [String] {
@@ -330,20 +333,48 @@ final class MenuTests: XCTestCase {
 
         // The submenu enables its items as AppKit validates them, which a test without NSApplication cannot; the
         // version has no action, so it shows as information.
-        let settings = menu.items[8].submenu!
+        let settings = menu.items[9].submenu!
         XCTAssertTrue(settings.autoenablesItems)
-        XCTAssertEqual(settings.items.map(\.title), ["Iris 1.0", "Check for Updates…", "Open at Login", "Allow Notes Access…", "",
-                                                     "Let Assistants Change Events With Other People"])
+        XCTAssertEqual(settings.items.map(\.title), ["Iris 1.0", "Check for Updates…", "Open at Login", "Public Address…",
+                                                     "Allow Notes Access…", "", "Let Assistants Change Events With Other People"])
+        XCTAssertEqual(settings.items[3].action, #selector(MenuActions.showPublicAddress))
         // Offered only while Notes was never asked.
-        XCTAssertTrue(settings.items[3].isHidden)
+        XCTAssertTrue(settings.items[4].isHidden)
         items.show(menuModel(.checking, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "not determined", contacts: .authorized)))
-        XCTAssertFalse(settings.items[3].isHidden)
-        XCTAssertEqual(settings.items[3].representedObject as? RowAction, .askNotes)
+        XCTAssertFalse(settings.items[4].isHidden)
+        XCTAssertEqual(settings.items[4].representedObject as? RowAction, .askNotes)
         XCTAssertNil(settings.items[0].action)
         XCTAssertEqual(settings.items[2].state, .on)
         XCTAssertTrue(settings.items[2].target === actions)
         XCTAssertEqual(settings.items[2].action, #selector(MenuActions.toggleOpenAtLogin))
         XCTAssertEqual(settings.items[1].action, #selector(SPUStandardUpdaterController.checkForUpdates))
+
+        // The assistants: none while OAuth is off; Connect alone for none signed in; a row each, with Disconnect…, before
+        // it; a store that cannot be read as one row. Between the apps and Settings, with a line after them.
+        let tail = ["---", "Settings >", "---", "Quit Iris"]
+        func assistants() -> [String] {
+            let all = described(menu)
+            return Array(all[(all.firstIndex(of: "Contacts >")! + 2)..<all.firstIndex(of: "Settings >")!])
+        }
+        items.show(menuModel(.checking, fine))
+        items.show(assistants: .off)
+        XCTAssertEqual(assistants(), [])
+        items.show(assistants: .rows([]))
+        XCTAssertEqual(assistants(), ["Connect an Assistant…", "---"])
+        let row = AssistantRow(host: "claude.ai", connected: nil, sharesHost: false, key: "k1")
+        items.show(assistants: .rows([row, AssistantRow(host: nil, connected: nil, sharesHost: false, key: "k2")]))
+        XCTAssertEqual(assistants(), ["claude.ai >", "Unknown Assistant >", "Connect an Assistant…", "---"])
+        let shownRow = menu.items.first { $0.title.hasPrefix("claude.ai") }!
+        XCTAssertFalse(shownRow.title.contains("k1"), "the key is never shown")
+        let disconnect = shownRow.submenu!.items[0]
+        XCTAssertEqual(disconnect.title, "Disconnect…")
+        _ = (disconnect.target as? NSObject)?.perform(disconnect.action, with: disconnect)
+        XCTAssertEqual(actions.assistantActions, [.disconnect(row)])
+        items.show(assistants: .unreadable("bad store"))
+        XCTAssertEqual(assistants(), ["Couldn't Read Connected Assistants…", "Connect an Assistant…", "---"])
+        items.show(assistants: .off)
+        XCTAssertEqual(assistants(), [])
+        XCTAssertEqual(Array(described(menu).suffix(tail.count)), tail)
     }
 
     /// The header's switch: read by VoiceOver as a switch, turned by a click or VoiceOver's press, each sending the
@@ -902,7 +933,7 @@ final class MenuTests: XCTestCase {
 
         // Settings: events with other people, enabled only while Calendar is Read & Write. Settings enables its items
         // as AppKit validates them: one without an action is disabled.
-        let settings = menu.items[8].submenu!
+        let settings = menu.items[9].submenu!
         XCTAssertTrue(settings.items.last === items.sharedEvents)
         XCTAssertEqual(described(settings).suffix(2), ["---", "(  Let Assistants Change Events With Other People)"])
         show(.file(ScopeFile(calendars: ["c1"], folders: [], writes: true, sharedEvents: true)), .listed(calendars))

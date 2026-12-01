@@ -491,7 +491,8 @@ final class AuthorizationServer {
         let refresh = refreshToken(grant: id)
         let grant = OAuthGrant(client: client, resource: found.resource, scope: grantScope, issuedAt: seconds,
                                access: .init(sha256: tokenDigest(access), expiresAt: seconds + accessTokenLifetime),
-                               refresh: .init(sha256: tokenDigest(refresh), expiresAt: seconds + refreshTokenLifetime), id: id)
+                               refresh: .init(sha256: tokenDigest(refresh), expiresAt: seconds + refreshTokenLifetime), id: id,
+                               connectedAt: seconds, redirectHost: URLComponents(string: found.redirectURI)?.host?.lowercased())
         var full = false
         do {
             try updateTokenStore(tokenStore) { grants in

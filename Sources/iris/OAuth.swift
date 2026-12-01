@@ -74,6 +74,10 @@ struct OAuthGrant: Codable, Equatable {
     var id: String? = nil
     /// The refresh token rotated out last, and when: presented again soon after, it is a retry, not a replay.
     var previous: Retired? = nil
+    /// When its code was exchanged, and the host of the redirect URI its sign-in returned to, which a refresh keeps;
+    /// none in a grant written before the menu showed them.
+    var connectedAt: Int? = nil
+    var redirectHost: String? = nil
 
     struct Retired: Codable, Equatable {
         var sha256: String

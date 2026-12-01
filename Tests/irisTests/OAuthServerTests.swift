@@ -378,6 +378,10 @@ final class OAuthServerTests: XCTestCase {
         let access1 = first.body["access_token"] as! String
         let refresh1 = first.body["refresh_token"] as! String
         XCTAssertTrue(call(access1))
+        // What the menu shows of it: when it connected, and the host its sign-in returned to.
+        let made = try XCTUnwrap(readTokenStore(server.tokenStore).first)
+        XCTAssertNotNil(made.connectedAt)
+        XCTAssertEqual(made.redirectHost, "claude.ai")
 
         // Another client, another scope or resource: refused, and nothing rotated.
         XCTAssertEqual(refresh(refresh1, client: "iris_c_two").body["error"] as? String, "invalid_grant")
@@ -394,6 +398,9 @@ final class OAuthServerTests: XCTestCase {
         XCTAssertEqual(refreshTokenGrant(refresh1), refreshTokenGrant(refresh2), "the same grant")
         XCTAssertFalse(call(access1), "the old access token ends with the refresh")
         XCTAssertTrue(call(access2))
+        let refreshed = try XCTUnwrap(readTokenStore(server.tokenStore).first)
+        XCTAssertEqual(refreshed.connectedAt, made.connectedAt, "a refresh keeps when it connected")
+        XCTAssertEqual(refreshed.redirectHost, made.redirectHost)
 
         // The rotated one again: the grant ends, its current tokens with it.
         let reused = refresh(refresh1, now: Date().addingTimeInterval(TimeInterval(refreshRetryWindow + 1)))
