@@ -1028,7 +1028,7 @@ enum AssistantAction: Equatable {
 /// The items of the assistants: one per assistant signed in, each with Disconnect…, or the problem reading them, then
 /// Connect an Assistant…. Nothing while OAuth is off; nothing for none signed in but Connect.
 @MainActor
-func assistantItems(_ answer: AssistantsAnswer, stop: CGFloat, target: MenuActions) -> [NSMenuItem] {
+func assistantItems(_ answer: AssistantsAnswer, target: MenuActions) -> [NSMenuItem] {
     func item(_ title: String, _ action: AssistantAction) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(MenuActions.chooseAssistant), keyEquivalent: "")
         item.target = target
@@ -1040,10 +1040,9 @@ func assistantItems(_ answer: AssistantsAnswer, stop: CGFloat, target: MenuActio
     case .off: return []
     case .unreadable(let problem): rows = [item("Couldn't Read Connected Assistants…", .problem(problem))]
     case .rows(let found):
+        // Titled by `MenuItems.titleRows`, at the stop the apps' rows share.
         rows = found.map { row in
-            let words = assistantWords(row)
-            let shown = NSMenuItem(title: words.title, action: nil, keyEquivalent: "")
-            shown.attributedTitle = rowTitle(words.title, words.detail, stop: stop)
+            let shown = NSMenuItem(title: "", action: nil, keyEquivalent: "")
             let submenu = NSMenu()
             submenu.autoenablesItems = false
             submenu.addItem(item("Disconnect…", .disconnect(row)))
@@ -1070,6 +1069,7 @@ final class MenuItems {
     let assistantsEnd = NSMenuItem.separator()  // after the assistants, hidden with them
     private var assistants: [NSMenuItem] = []
     private var assistantsShown: AssistantsAnswer?
+    private var assistantsWords: [RowWords] = []  // the assistant rows' words, the first of `assistants`
     private let target: MenuActions
     private var shown: MenuModel?
     private var sharesShown: [ShareMenu]?
@@ -1113,11 +1113,9 @@ final class MenuItems {
         headerView.toggle.isEnabled = model.switchEnabled
         failure.isHidden = model.failure == nil
         headerView.status = model.status
-        // As wide as the menu will be: at least its minimum, or the header's line.
-        let stop = max(menuWidth, headerView.frame.width) - rowTitleEnd()
+        titleRows()
         for (index, row) in model.rows.enumerated() {
             let item = rows[index]
-            item.attributedTitle = rowTitle(row.title, row.detail, stop: stop)
             item.representedObject = row.action
             // A row that needs access has no submenu: its click asks for it, or opens its pane.
             item.submenu = row.action == nil ? shares[index] : nil
@@ -1130,10 +1128,28 @@ final class MenuItems {
         guard answer != assistantsShown, let menu = assistantsEnd.menu else { return }
         assistantsShown = answer
         assistants.forEach(menu.removeItem)
-        assistants = assistantItems(answer, stop: max(menuWidth, headerView.frame.width) - rowTitleEnd(), target: target)
+        if case .rows(let found) = answer { assistantsWords = found.map(assistantWords) } else { assistantsWords = [] }
+        assistants = assistantItems(answer, target: target)
+        titleRows()
         let at = menu.index(of: assistantsEnd)
         for (offset, item) in assistants.enumerated() { menu.insertItem(item, at: at + offset) }
         assistantsEnd.isHidden = assistants.isEmpty
+    }
+
+    /// Every row, the apps' and the assistants', titled with its words at the right ending at one stop, so they line
+    /// up: as wide as the menu needs to be, at least its minimum, the header's line, or the widest row whole, up to
+    /// `rowCap`.
+    private func titleRows() {
+        let apps: [RowWords] = shown?.rows.map { (title: $0.title, detail: $0.detail) } ?? []
+        let rowsWords = Array(zip(rows, apps)) + Array(zip(assistants, assistantsWords))
+        let fitted = rowsWords.map { capped($0.1) }
+        let need = fitted.map { rowTitleNeed($0.title, $0.detail) }.max() ?? 0
+        // The header's frame is the menu's width once AppKit has sized it, which never shrinks while the menu is
+        // open, so the stop never leaves a gap before the arrows.
+        let stop = max(max(menuWidth, headerView.frame.width) - rowTitleEnd(), need)
+        for ((item, _), shown) in zip(rowsWords, fitted) {
+            item.attributedTitle = rowTitle(shown.title, shown.detail, stop: stop)
+        }
     }
 
     /// The rows' submenus: the choices (Contacts' can hold a separator), then a separator and the items line, both
@@ -1215,6 +1231,36 @@ func rowTitle(_ title: String, _ detail: String?, stop: CGFloat) -> NSAttributed
                                                                           .foregroundColor: NSColor.secondaryLabelColor]))
     }
     return text
+}
+
+/// A row's title, and its words at the right.
+typealias RowWords = (title: String, detail: String?)
+
+/// The least tab stop that shows a row whole: its title, a gap, then its words at the right. A stop short of it cuts
+/// the words off.
+@MainActor
+func rowTitleNeed(_ title: String, _ detail: String?) -> CGFloat {
+    let font = NSFont.menuFont(ofSize: 0)
+    func width(_ text: String) -> CGFloat { ceil(NSAttributedString(string: text, attributes: [.font: font]).size().width) }
+    return width(title) + (detail.map { 24 + width($0) } ?? 0)
+}
+
+/// The widest a row's words may need, so a long host (a redirect URI may have 512 bytes) cannot widen the menu off
+/// the screen.
+let rowCap: CGFloat = 480
+
+/// A row's words within `rowCap`: a title too long keeps its end, after "…", as a host's end says whose it is.
+@MainActor
+func capped(_ words: RowWords) -> RowWords {
+    guard rowTitleNeed(words.title, words.detail) > rowCap else { return words }
+    func shown(_ kept: Int) -> String { "…" + words.title.suffix(kept) }
+    // The longest end that fits, by halves: the width only falls as the end shortens.
+    var low = 1, high = words.title.count - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if rowTitleNeed(shown(middle), words.detail) <= rowCap { low = middle } else { high = middle - 1 }
+    }
+    return (title: shown(low), detail: words.detail)
 }
 
 /// How much wider than its title's tab stop AppKit makes a menu for an item with a submenu: the title's start, and
