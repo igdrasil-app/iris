@@ -1140,9 +1140,14 @@ final class MenuItems {
     /// up: as wide as the menu needs to be, at least its minimum, the header's line, or the widest row whole.
     private func titleRows() {
         let apps: [RowWords] = shown?.rows.map { (title: $0.title, detail: $0.detail) } ?? []
-        let need = (apps + assistantsWords).map { rowTitleNeed($0.title, $0.detail) }.max() ?? 0
-        let stop = max(max(menuWidth, headerView.lineWidth) - rowTitleEnd(), need)
+        // A host can be long (up to a redirect URI's 512 bytes): past the cap, its row is cut off, not the menu
+        // widened off the screen.
+        let need = min((apps + assistantsWords).map { rowTitleNeed($0.title, $0.detail) }.max() ?? 0, 480)
+        // The header's frame is the menu's width once AppKit has sized it, which never shrinks while the menu is
+        // open, so the stop never leaves a gap before the arrows.
+        let stop = max(max(menuWidth, headerView.frame.width) - rowTitleEnd(), need)
         for (item, words) in Array(zip(rows, apps)) + Array(zip(assistants, assistantsWords)) {
+            item.title = words.title
             item.attributedTitle = rowTitle(words.title, words.detail, stop: stop)
         }
     }
@@ -1422,8 +1427,6 @@ final class MenuHeader: NSView {
     private let name = NSTextField(labelWithString: "Iris")
     private let state = NSTextField(labelWithString: "")
     let toggle = MenuSwitch()
-    /// The width its line needs; the frame is the menu's, which the rows can widen.
-    private(set) var lineWidth: CGFloat = 0
 
     var status: String {
         get { state.stringValue }
@@ -1431,7 +1434,6 @@ final class MenuHeader: NSView {
             state.stringValue = newValue
             // Wide enough for the line; the menu makes it as wide as the menu.
             let fitting = fittingSize
-            lineWidth = fitting.width
             setFrameSize(NSSize(width: max(frame.size.width, fitting.width), height: fitting.height))
         }
     }
