@@ -1252,13 +1252,15 @@ let rowCap: CGFloat = 480
 /// A row's words within `rowCap`: a title too long keeps its end, after "…", as a host's end says whose it is.
 @MainActor
 func capped(_ words: RowWords) -> RowWords {
-    var title = words.title
-    var kept = title.count
-    while kept > 1, rowTitleNeed(title, words.detail) > rowCap {
-        kept -= 1
-        title = "…" + words.title.suffix(kept)
+    guard rowTitleNeed(words.title, words.detail) > rowCap else { return words }
+    func shown(_ kept: Int) -> String { "…" + words.title.suffix(kept) }
+    // The longest end that fits, by halves: the width only falls as the end shortens.
+    var low = 1, high = words.title.count - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if rowTitleNeed(shown(middle), words.detail) <= rowCap { low = middle } else { high = middle - 1 }
     }
-    return (title: title, detail: words.detail)
+    return (title: shown(low), detail: words.detail)
 }
 
 /// How much wider than its title's tab stop AppKit makes a menu for an item with a submenu: the title's start, and
