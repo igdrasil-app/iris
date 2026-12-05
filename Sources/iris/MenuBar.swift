@@ -1028,7 +1028,7 @@ enum AssistantAction: Equatable {
 /// The items of the assistants: one per assistant signed in, each with Disconnect…, or the problem reading them, then
 /// Connect an Assistant…. Nothing while OAuth is off; nothing for none signed in but Connect.
 @MainActor
-func assistantItems(_ answer: AssistantsAnswer, stop: CGFloat, target: MenuActions) -> [NSMenuItem] {
+func assistantItems(_ answer: AssistantsAnswer, target: MenuActions) -> [NSMenuItem] {
     func item(_ title: String, _ action: AssistantAction) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(MenuActions.chooseAssistant), keyEquivalent: "")
         item.target = target
@@ -1040,10 +1040,9 @@ func assistantItems(_ answer: AssistantsAnswer, stop: CGFloat, target: MenuActio
     case .off: return []
     case .unreadable(let problem): rows = [item("Couldn't Read Connected Assistants…", .problem(problem))]
     case .rows(let found):
+        // Titled by `MenuItems.titleRows`, at the stop the apps' rows share.
         rows = found.map { row in
-            let words = assistantWords(row)
-            let shown = NSMenuItem(title: words.title, action: nil, keyEquivalent: "")
-            shown.attributedTitle = rowTitle(words.title, words.detail, stop: stop)
+            let shown = NSMenuItem(title: "", action: nil, keyEquivalent: "")
             let submenu = NSMenu()
             submenu.autoenablesItems = false
             submenu.addItem(item("Disconnect…", .disconnect(row)))
@@ -1070,7 +1069,7 @@ final class MenuItems {
     let assistantsEnd = NSMenuItem.separator()  // after the assistants, hidden with them
     private var assistants: [NSMenuItem] = []
     private var assistantsShown: AssistantsAnswer?
-    private var assistantsNeed: CGFloat = 0  // the least stop that shows every assistant row whole
+    private var assistantsWords: [RowWords] = []  // the assistant rows' words, the first of `assistants`
     private let target: MenuActions
     private var shown: MenuModel?
     private var sharesShown: [ShareMenu]?
@@ -1129,33 +1128,22 @@ final class MenuItems {
         guard answer != assistantsShown, let menu = assistantsEnd.menu else { return }
         assistantsShown = answer
         assistants.forEach(menu.removeItem)
-        if case .rows(let found) = answer {
-            assistantsNeed = found.map { row in
-                let words = assistantWords(row)
-                return rowTitleNeed(words.title, words.detail)
-            }.max() ?? 0
-        } else {
-            assistantsNeed = 0
-        }
-        assistants = assistantItems(answer, stop: stop(), target: target)
+        if case .rows(let found) = answer { assistantsWords = found.map(assistantWords) } else { assistantsWords = [] }
+        assistants = assistantItems(answer, target: target)
         titleRows()
         let at = menu.index(of: assistantsEnd)
         for (offset, item) in assistants.enumerated() { menu.insertItem(item, at: at + offset) }
         assistantsEnd.isHidden = assistants.isEmpty
     }
 
-    /// Where every row's words at the right end, the same for all so they line up: as wide as the menu will be, at
-    /// least its minimum or the header's line, and wider when an assistant row needs it.
-    private func stop() -> CGFloat {
-        max(max(menuWidth, headerView.frame.width) - rowTitleEnd(), assistantsNeed)
-    }
-
-    /// The apps' rows titled again at the current stop; also after the assistants change it.
+    /// Every row, the apps' and the assistants', titled with its words at the right ending at one stop, so they line
+    /// up: as wide as the menu needs to be, at least its minimum, the header's line, or the widest row whole.
     private func titleRows() {
-        guard let shown else { return }
-        let stop = stop()
-        for (index, row) in shown.rows.enumerated() {
-            rows[index].attributedTitle = rowTitle(row.title, row.detail, stop: stop)
+        let apps: [RowWords] = shown?.rows.map { (title: $0.title, detail: $0.detail) } ?? []
+        let need = (apps + assistantsWords).map { rowTitleNeed($0.title, $0.detail) }.max() ?? 0
+        let stop = max(max(menuWidth, headerView.lineWidth) - rowTitleEnd(), need)
+        for (item, words) in Array(zip(rows, apps)) + Array(zip(assistants, assistantsWords)) {
+            item.attributedTitle = rowTitle(words.title, words.detail, stop: stop)
         }
     }
 
@@ -1239,6 +1227,9 @@ func rowTitle(_ title: String, _ detail: String?, stop: CGFloat) -> NSAttributed
     }
     return text
 }
+
+/// A row's title, and its words at the right.
+typealias RowWords = (title: String, detail: String?)
 
 /// The least tab stop that shows a row whole: its title, a gap, then its words at the right. A stop short of it cuts
 /// the words off.
@@ -1431,6 +1422,8 @@ final class MenuHeader: NSView {
     private let name = NSTextField(labelWithString: "Iris")
     private let state = NSTextField(labelWithString: "")
     let toggle = MenuSwitch()
+    /// The width its line needs; the frame is the menu's, which the rows can widen.
+    private(set) var lineWidth: CGFloat = 0
 
     var status: String {
         get { state.stringValue }
@@ -1438,6 +1431,7 @@ final class MenuHeader: NSView {
             state.stringValue = newValue
             // Wide enough for the line; the menu makes it as wide as the menu.
             let fitting = fittingSize
+            lineWidth = fitting.width
             setFrameSize(NSSize(width: max(frame.size.width, fitting.width), height: fitting.height))
         }
     }
