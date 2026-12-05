@@ -81,7 +81,7 @@ final class AddressWindow: NSObject {
         problem.isHidden = true
         let explanation = label("Assistants like Claude and ChatGPT connect to Iris through this address. It must be an "
             + "https address that reaches this Mac, such as one Tailscale Funnel gives it; Iris does not set that up. "
-            + "Leave it empty to turn this off.", size: NSFont.smallSystemFontSize, secondary: true)
+            + "The command tailscale funnel status shows yours. Leave it empty to turn this off.", size: NSFont.smallSystemFontSize, secondary: true)
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelled))
         cancel.keyEquivalent = "\u{1b}"
         let saveButton = NSButton(title: "Save", target: self, action: #selector(saved))

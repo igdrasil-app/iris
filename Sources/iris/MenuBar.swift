@@ -1070,6 +1070,7 @@ final class MenuItems {
     let assistantsEnd = NSMenuItem.separator()  // after the assistants, hidden with them
     private var assistants: [NSMenuItem] = []
     private var assistantsShown: AssistantsAnswer?
+    private var assistantsNeed: CGFloat = 0  // the least stop that shows every assistant row whole
     private let target: MenuActions
     private var shown: MenuModel?
     private var sharesShown: [ShareMenu]?
@@ -1113,11 +1114,9 @@ final class MenuItems {
         headerView.toggle.isEnabled = model.switchEnabled
         failure.isHidden = model.failure == nil
         headerView.status = model.status
-        // As wide as the menu will be: at least its minimum, or the header's line.
-        let stop = max(menuWidth, headerView.frame.width) - rowTitleEnd()
+        titleRows()
         for (index, row) in model.rows.enumerated() {
             let item = rows[index]
-            item.attributedTitle = rowTitle(row.title, row.detail, stop: stop)
             item.representedObject = row.action
             // A row that needs access has no submenu: its click asks for it, or opens its pane.
             item.submenu = row.action == nil ? shares[index] : nil
@@ -1130,10 +1129,34 @@ final class MenuItems {
         guard answer != assistantsShown, let menu = assistantsEnd.menu else { return }
         assistantsShown = answer
         assistants.forEach(menu.removeItem)
-        assistants = assistantItems(answer, stop: max(menuWidth, headerView.frame.width) - rowTitleEnd(), target: target)
+        if case .rows(let found) = answer {
+            assistantsNeed = found.map { row in
+                let words = assistantWords(row)
+                return rowTitleNeed(words.title, words.detail)
+            }.max() ?? 0
+        } else {
+            assistantsNeed = 0
+        }
+        assistants = assistantItems(answer, stop: stop(), target: target)
+        titleRows()
         let at = menu.index(of: assistantsEnd)
         for (offset, item) in assistants.enumerated() { menu.insertItem(item, at: at + offset) }
         assistantsEnd.isHidden = assistants.isEmpty
+    }
+
+    /// Where every row's words at the right end, the same for all so they line up: as wide as the menu will be, at
+    /// least its minimum or the header's line, and wider when an assistant row needs it.
+    private func stop() -> CGFloat {
+        max(max(menuWidth, headerView.frame.width) - rowTitleEnd(), assistantsNeed)
+    }
+
+    /// The apps' rows titled again at the current stop; also after the assistants change it.
+    private func titleRows() {
+        guard let shown else { return }
+        let stop = stop()
+        for (index, row) in shown.rows.enumerated() {
+            rows[index].attributedTitle = rowTitle(row.title, row.detail, stop: stop)
+        }
     }
 
     /// The rows' submenus: the choices (Contacts' can hold a separator), then a separator and the items line, both
@@ -1215,6 +1238,15 @@ func rowTitle(_ title: String, _ detail: String?, stop: CGFloat) -> NSAttributed
                                                                           .foregroundColor: NSColor.secondaryLabelColor]))
     }
     return text
+}
+
+/// The least tab stop that shows a row whole: its title, a gap, then its words at the right. A stop short of it cuts
+/// the words off.
+@MainActor
+func rowTitleNeed(_ title: String, _ detail: String?) -> CGFloat {
+    let font = NSFont.menuFont(ofSize: 0)
+    func width(_ text: String) -> CGFloat { ceil(NSAttributedString(string: text, attributes: [.font: font]).size().width) }
+    return width(title) + (detail.map { 24 + width($0) } ?? 0)
 }
 
 /// How much wider than its title's tab stop AppKit makes a menu for an item with a submenu: the title's start, and
