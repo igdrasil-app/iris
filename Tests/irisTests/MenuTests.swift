@@ -253,6 +253,7 @@ final class MenuTests: XCTestCase {
         var assistantActions: [AssistantAction] = []
         func chooseAssistant(_ sender: NSMenuItem) { assistantActions.append(sender.representedObject as! AssistantAction) }
         func showPublicAddress() {}
+        func toggleRelay() {}
     }
 
     private func labels(_ view: NSView) -> [String] {
@@ -347,19 +348,33 @@ final class MenuTests: XCTestCase {
         // version has no action, so it shows as information.
         let settings = menu.items[9].submenu!
         XCTAssertTrue(settings.autoenablesItems)
-        XCTAssertEqual(settings.items.map(\.title), ["Iris 1.0", "Check for Updates…", "Open at Login", "Public Address…",
-                                                     "Allow Notes Access…", "", "Let Assistants Change Events With Other People"])
-        XCTAssertEqual(settings.items[3].action, #selector(MenuActions.showPublicAddress))
+        XCTAssertEqual(settings.items.map(\.title), ["Iris 1.0", "Check for Updates…", "Open at Login", "Iris Relay",
+                                                     "Public Address…", "Allow Notes Access…", "",
+                                                     "Let Assistants Change Events With Other People"])
+        XCTAssertEqual(settings.items[3].action, #selector(MenuActions.toggleRelay))
+        XCTAssertEqual(settings.items[3].state, .off)
+        XCTAssertEqual(settings.items[4].action, #selector(MenuActions.showPublicAddress))
         // Offered only while Notes was never asked.
-        XCTAssertTrue(settings.items[4].isHidden)
+        XCTAssertTrue(settings.items[5].isHidden)
         items.show(menuModel(.checking, Permissions(calendar: .fullAccess, reminders: .fullAccess, notes: "not determined", contacts: .authorized)))
-        XCTAssertFalse(settings.items[4].isHidden)
-        XCTAssertEqual(settings.items[4].representedObject as? RowAction, .askNotes)
+        XCTAssertFalse(settings.items[5].isHidden)
+        XCTAssertEqual(settings.items[5].representedObject as? RowAction, .askNotes)
         XCTAssertNil(settings.items[0].action)
         XCTAssertEqual(settings.items[2].state, .on)
         XCTAssertTrue(settings.items[2].target === actions)
         XCTAssertEqual(settings.items[2].action, #selector(MenuActions.toggleOpenAtLogin))
         XCTAssertEqual(settings.items[1].action, #selector(SPUStandardUpdaterController.checkForUpdates))
+
+        // Relay status and failure show in the header while the switch's server is on.
+        let onMine = RemoteServerStatus(phase: .on(port: 8788), pid: 42)
+        XCTAssertEqual(menuModel(.known(state(listeners: [])), fine, onMine, relay: .connecting).status,
+                       "On · connecting relay…")
+        let relayFailed = menuModel(.known(state(listeners: [])), fine, onMine, relay: .failed("bad token"))
+        XCTAssertEqual(relayFailed.status, "On · relay couldn't start")
+        XCTAssertEqual(relayFailed.failure, "bad token")
+        XCTAssertEqual(menuModel(.known(state(listeners: [])), fine, onMine,
+                                 relay: .connected("https://a.r.igdrasil.app")).status,
+                       "On · no activity yet")
 
         // The assistants: none while OAuth is off; Connect alone for none signed in; a row each, with Disconnect…, before
         // it; a store that cannot be read as one row. Between the apps and Settings, with a line after them.

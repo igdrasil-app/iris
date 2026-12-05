@@ -79,9 +79,9 @@ final class AddressWindow: NSObject {
         field.placeholderString = "https://your-mac.tailnet.ts.net"
         problem.textColor = .systemRed
         problem.isHidden = true
-        let explanation = label("Assistants like Claude and ChatGPT connect to Iris through this address. It must be an "
-            + "https address that reaches this Mac, such as one Tailscale Funnel gives it; Iris does not set that up. "
-            + "Run tailscale funnel status: yours is the https address before “(Funnel on)”. "
+        let explanation = label("Assistants like Claude and ChatGPT connect to Iris through this address. Turn on Iris Relay "
+            + "in Settings for a built-in zero-knowledge address, or enter your own https address (such as Tailscale Funnel: "
+            + "run tailscale funnel status and take the https address before “(Funnel on)”). "
             + "Leave it empty to turn this off.", size: NSFont.smallSystemFontSize, secondary: true)
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelled))
         cancel.keyEquivalent = "\u{1b}"

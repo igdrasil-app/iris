@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/igdrasil-app/iris/relay/internal/client"
+	"github.com/igdrasil-app/iris/relay/internal/proto"
 	"golang.org/x/crypto/acme/autocert"
 )
 
@@ -27,9 +29,24 @@ func main() {
 	target := flag.String("target", "http://127.0.0.1:8788", "local Iris HTTP server URL")
 	stateDir := flag.String("state-dir", defaultState, "directory for key and Let's Encrypt cert cache")
 	tokenFile := flag.String("token-file", "", "optional file containing enrollment token")
+	printURL := flag.Bool("print-url", false, "print the derived https:// origin for this Mac's key and exit")
 	flag.Parse()
 
 	logger := log.New(os.Stderr, "iris-relay-client: ", log.LstdFlags)
+
+	if err := os.MkdirAll(*stateDir, 0o700); err != nil {
+		logger.Fatalf("create state-dir: %v", err)
+	}
+	keyPath := filepath.Join(*stateDir, "key.json")
+	priv, err := client.LoadOrCreateKey(keyPath)
+	if err != nil {
+		logger.Fatalf("load key: %v", err)
+	}
+	if *printURL {
+		pub := priv.Public().(ed25519.PublicKey)
+		fmt.Printf("https://%s.%s\n", proto.Label(pub), strings.ToLower(strings.TrimSpace(*domain)))
+		return
+	}
 
 	targetURL, err := url.Parse(*target)
 	if err != nil || (targetURL.Scheme != "http" && targetURL.Scheme != "https") || targetURL.Host == "" {
@@ -43,15 +60,6 @@ func main() {
 			logger.Fatalf("read token-file: %v", err)
 		}
 		enrollToken = strings.TrimSpace(string(raw))
-	}
-
-	if err := os.MkdirAll(*stateDir, 0o700); err != nil {
-		logger.Fatalf("create state-dir: %v", err)
-	}
-	keyPath := filepath.Join(*stateDir, "key.json")
-	priv, err := client.LoadOrCreateKey(keyPath)
-	if err != nil {
-		logger.Fatalf("load key: %v", err)
 	}
 
 	certDir := filepath.Join(*stateDir, "certs")

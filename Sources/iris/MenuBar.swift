@@ -37,10 +37,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     private var menuOpen = false
     private lazy var remoteCheck = BackgroundCheck(compute: { checkRemote() }) { [weak self] in self?.show(remote: $0) }
     // The switch's server: this binary, with the server's default paths.
-    private lazy var server = RemoteServer(executable: executablePath() ?? Bundle.main.executablePath ?? "iris",
+    private var irisExecutable: String { executablePath() ?? Bundle.main.executablePath ?? "iris" }
+    private lazy var server = RemoteServer(executable: irisExecutable,
                                            defaults: .standard, active: { [weak self] in self?.serverActive() }) {
         [weak self] _ in self?.serverChanged()
     }
+    private lazy var relay = RelayClient(executable: relayExecutable(beside: irisExecutable), defaults: .standard,
+                                         changed: { [weak self] _ in self?.relayChanged() })
     // The icon's mark for a request just made, and the one timer that takes it away.
     private var mark = ActivityMark()
     private var markTimer: Timer?
@@ -82,6 +85,12 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         assistantsOffered(server.status, served: server.servedPublicURL, setting: publicURLNow)
     }
 
+    private var relayActive: Bool {
+        guard server.isOn else { return false }
+        if case .outside = server.status.phase { return false }
+        return true
+    }
+
     override init() {
         super.init()
         NSApplication.shared.delegate = self
@@ -99,11 +108,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         server.start()
+        relay.start(active: relayActive, port: server.port)
         // Quit Iris, and logging out, end in terminate, which posts this; a server left by any other end is
         // stopped at the next launch.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.clearMark()
+                self?.relay.quit()
                 self?.server.quit()
             }
         }
@@ -130,7 +141,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     private func model() -> MenuModel {
         menuModel(remote, permissions, server.status, scopeFile: scopeFile, activity: server.activity, now: activityNow(),
-                  fits: headerLineFits)
+                  fits: headerLineFits, relay: relay.phase)
     }
 
     private func showMenu() {
@@ -191,8 +202,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     // While the menu is open, what the rows allow is worked out again for the server now running, or not; a
     // closed menu has it worked out when it opens.
     private func serverChanged() {
+        relay.sync(active: relayActive, port: server.port)
         showMenu()
         if menuOpen { remoteCheck.start() }
+    }
+
+    private func relayChanged() {
+        showMenu()
     }
 
     /// Asks about Notes off the main thread: the call takes milliseconds and has been known to hang.
@@ -235,7 +251,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         }
         readScopeFile()
         let items = MenuItems(target: self)
-        fill(menu, with: items, version: version, openAtLogin: login, target: self, updater: updater)
+        fill(menu, with: items, version: version, openAtLogin: login, relayOn: relay.isOn ? .on : .off,
+             target: self, updater: updater)
         shown = items
         showMenu()
         remoteCheck.start()
@@ -398,21 +415,30 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     func toggleRemoteAccess(_ sender: MenuSwitch) {
         server.turn(on: sender.state == .on)
+        relay.sync(active: relayActive, port: server.port)
         if sender.state != .on { clearMark() }
         showMenu()
     }
 
     func showRemoteFailure() {
-        guard case .failed(let reason) = server.status.phase else { return }
-        NSApp.activate()
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Remote access couldn't start"
-        // A server that would not stop still runs: no try can be made until it has exited.
-        let retry = server.status.pid == nil ? remoteRetryNote
-            : "Iris must wait for the previous server to exit before it can try again."
-        alert.informativeText = reason + "\n\n" + retry
-        alert.runModal()
+        if case .failed(let reason) = server.status.phase {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Remote access couldn't start"
+            // A server that would not stop still runs: no try can be made until it has exited.
+            let retry = server.status.pid == nil ? remoteRetryNote
+                : "Iris must wait for the previous server to exit before it can try again."
+            alert.informativeText = reason + "\n\n" + retry
+            alert.runModal()
+        } else if case .failed(let reason) = relay.phase {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Iris Relay couldn't start"
+            alert.informativeText = reason + "\n\n" + remoteRetryNote
+            alert.runModal()
+        }
     }
 
     func toggleOpenAtLogin() {
@@ -441,13 +467,46 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         }
     }
 
-    /// Saved, or removed for none; the switch's server is started again to take it, as after a tick.
+    /// Turns Iris Relay on (deriving this Mac's permanent zero-knowledge relay URL) or off (clearing the public URL).
+    func toggleRelay() {
+        if relay.isOn {
+            relay.turn(on: false)
+            applyPublicAddress(nil)
+            return
+        }
+        let helper = relayExecutable(beside: irisExecutable)
+        onStores({ try relayPublicURL(executable: helper) }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let url):
+                relay.turn(on: true)
+                relay.sync(active: relayActive, port: server.port)
+                applyPublicAddress(url)
+            case .failure(let error):
+                showProblem("Couldn't turn on Iris Relay", "\(error)")
+            }
+        }
+    }
+
+    /// Saved, or removed for none; a custom address (or clearing it) turns Iris Relay off.
     private func setPublicAddress(_ address: String?) {
+        let current = UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL)
+        if address == nil ? current == nil : address == current as? String { return }
+        if relay.isOn { relay.turn(on: false) }
+        applyPublicAddress(address)
+    }
+
+    /// Writes or clears the public address and restarts the switch's server to take it.
+    private func applyPublicAddress(_ address: String?) {
         let defaults = UserDefaults.standard
         let current = defaults.object(forKey: RemoteAccessKey.publicURL)
-        if address == nil ? current == nil : address == current as? String { return }
+        let changed = address == nil ? current != nil : address != current as? String
         if let address { defaults.set(address, forKey: RemoteAccessKey.publicURL) } else {
             defaults.removeObject(forKey: RemoteAccessKey.publicURL)
+        }
+        guard changed else {
+            showMenu()
+            return
         }
         // A code is for the address before: its window closes, and the last pairing window opened, shown or not.
         if connectWindowMade { connectWindow.close() }
@@ -894,7 +953,8 @@ let remoteRetryNote = "Iris tries again every \(Int(RemoteServerTiming().retry))
 /// The switch is on while the switch's server runs, starts or cannot start, and while any other server runs; it
 /// cannot be turned off while only others run, since Iris does not stop what it did not start.
 func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: RemoteServerStatus = RemoteServerStatus(),
-               scopeFile: ScopeFileState = .missing, activity: RemoteActivity = RemoteActivity(), now: Date = Date(), fits: (String) -> Bool = { _ in true }) -> MenuModel {
+               scopeFile: ScopeFileState = .missing, activity: RemoteActivity = RemoteActivity(), now: Date = Date(),
+               fits: (String) -> Bool = { _ in true }, relay: RelayPhase = .off) -> MenuModel {
     var allows: (AppAccess?) -> String? = { _ in nil }
     if case .known(let state) = remote {
         let listeners = state.listeners
@@ -927,8 +987,9 @@ func menuModel(_ remote: RemoteAnswer, _ permissions: Permissions, _ server: Rem
     }
     // With no server of its own running, any other running is what the menu shows, a failure to start included.
     let outside = server.pid == nil && !otherServers(remote, server).isEmpty
-    let failure: String? = if case .failed(let reason) = server.phase, !outside { reason } else { nil }
-    return MenuModel(status: remoteStatusLine(remote, server, activity: activity, now: now, fits: fits), rows: [
+    let relayFailure: String? = if case .failed(let reason) = relay, !outside { reason } else { nil }
+    let failure: String? = if case .failed(let reason) = server.phase, !outside { reason } else { relayFailure }
+    return MenuModel(status: remoteStatusLine(remote, server, activity: activity, now: now, fits: fits, relay: relay), rows: [
         row("Calendar", state?.calendar, problem: calendarFix),
         row("Reminders", state?.reminders, problem: remindersFix),
         row("Notes", state?.notes, problem: permissions.notes == "denied" ? .open(.automation) : nil),
@@ -975,7 +1036,7 @@ private func accessWords(_ access: AppAccess) -> String {
 /// the menu shows none. For the switch's own server alone, with settings that need nothing, who has used it lately
 /// (`activityStatus`).
 func remoteStatusLine(_ remote: RemoteAnswer, _ server: RemoteServerStatus, activity: RemoteActivity = RemoteActivity(),
-                      now: Date = Date(), fits: (String) -> Bool = { _ in true }) -> String {
+                      now: Date = Date(), fits: (String) -> Bool = { _ in true }, relay: RelayPhase = .off) -> String {
     let others = otherServers(remote, server)
     if server.pid == nil && !others.isEmpty {
         return "On · " + (others.count == 1 ? "run outside Iris" : "\(others.count) servers run outside Iris")
@@ -999,7 +1060,11 @@ func remoteStatusLine(_ remote: RemoteAnswer, _ server: RemoteServerStatus, acti
             let warning = settingsWarning(remote, [mine.state])
             if !warning.isEmpty { return "Remote access on" + warning }
         }
-        return activityStatus(activity, now: now, fits: fits)
+        switch relay {
+        case .failed: return "On · relay couldn't start"
+        case .connecting: return "On · connecting relay…"
+        case .off, .connected: return activityStatus(activity, now: now, fits: fits)
+        }
     case .off, .outside:
         switch remote {
         case .checking: return "Checking…"
@@ -1017,6 +1082,7 @@ func remoteStatusLine(_ remote: RemoteAnswer, _ server: RemoteServerStatus, acti
     func toggleOpenAtLogin()
     func chooseAssistant(_ sender: NSMenuItem)
     func showPublicAddress()
+    func toggleRelay()
 }
 
 enum AssistantAction: Equatable {
@@ -1280,7 +1346,7 @@ func rowTitleEnd() -> CGFloat {
 /// does something, so none reads as grey information; a click on a row with nothing to fix just closes the menu.
 @MainActor
 func fill(_ menu: NSMenu, with items: MenuItems, version: String?, openAtLogin: NSControl.StateValue,
-          target: MenuActions, updater: AnyObject?) {
+          relayOn: NSControl.StateValue = .off, target: MenuActions, updater: AnyObject?) {
     menu.removeAllItems()
     menu.autoenablesItems = false
     menu.showsStateColumn = false
@@ -1302,6 +1368,10 @@ func fill(_ menu: NSMenu, with items: MenuItems, version: String?, openAtLogin: 
     login.target = target
     login.state = openAtLogin
     settings.addItem(login)
+    let relayItem = NSMenuItem(title: "Iris Relay", action: #selector(MenuActions.toggleRelay), keyEquivalent: "")
+    relayItem.target = target
+    relayItem.state = relayOn
+    settings.addItem(relayItem)
     let address = NSMenuItem(title: "Public Address…", action: #selector(MenuActions.showPublicAddress), keyEquivalent: "")
     address.target = target
     settings.addItem(address)

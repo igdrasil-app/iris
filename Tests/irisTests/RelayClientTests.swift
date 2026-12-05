@@ -1,0 +1,140 @@
+import XCTest
+@testable import iris
+
+/// The bundled relay helper's lifecycle with a stand-in script: connecting, stopping, port change, crash restart,
+/// start failure, leftover cleanup, and `--print-url`.
+final class RelayClientTests: XCTestCase {
+    private var folder = ""
+    private var defaults: UserDefaults!
+
+    override func setUpWithError() throws {
+        folder = NSTemporaryDirectory() + "iris-relay-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        defaults = UserDefaults(suiteName: folder + "/defaults")
+    }
+
+    override func tearDownWithError() throws {
+        defaults.removePersistentDomain(forName: folder + "/defaults")
+        try? FileManager.default.removeItem(atPath: folder)
+    }
+
+    private func script(_ body: String) throws -> String {
+        let path = folder + "/relay-" + UUID().uuidString
+        try ("#!/bin/sh\n" + body + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+        chmod(path, 0o700)
+        return path
+    }
+
+    @MainActor
+    private func relay(_ executable: String, timing: RelayTiming = RelayTiming(),
+                       lookup: @escaping (pid_t) -> (started: Double, parent: pid_t)? = processStart,
+                       seen: @escaping (RelayPhase) -> Void = { _ in }) -> RelayClient {
+        RelayClient(executable: executable, stateDir: folder + "/state", log: folder + "/logs/relay.log",
+                    defaults: defaults, lookup: lookup, timing: timing, changed: seen)
+    }
+
+    @MainActor
+    private func wait(_ seconds: Double, until done: () -> Bool) {
+        let deadline = DispatchTime.now() + seconds
+        while !done() && DispatchTime.now() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    func testRelayPublicURL() throws {
+        let helper = try script("echo https://pcm22fkgt6ddvnhl.r.igdrasil.app")
+        XCTAssertEqual(try relayPublicURL(executable: helper, stateDir: folder + "/state"),
+                       "https://pcm22fkgt6ddvnhl.r.igdrasil.app")
+        XCTAssertThrowsError(try relayPublicURL(executable: folder + "/missing", stateDir: folder + "/state"))
+        let failing = try script("echo bad key >&2; exit 1")
+        XCTAssertThrowsError(try relayPublicURL(executable: failing, stateDir: folder + "/state"))
+    }
+
+    @MainActor
+    func testStartsStopsAndTracksServerActiveAndPort() throws {
+        let argsFile = folder + "/args.txt"
+        let helper = try script("""
+            echo "$@" >> "\(argsFile)"
+            echo "https://pcm22fkgt6ddvnhl.r.igdrasil.app"
+            echo "connected log line" >&2
+            trap 'exit 0' TERM
+            while true; do sleep 1; done
+            """)
+        let client = relay(helper)
+        defer { client.quit() }
+
+        // Stays off while either relayOn or server active is false.
+        client.start(active: true, port: 8788)
+        XCTAssertEqual(client.phase, .off)
+        XCTAssertEqual(client.starts, 0)
+
+        client.turn(on: true)
+        wait(2) { client.phase == .connected("https://pcm22fkgt6ddvnhl.r.igdrasil.app") }
+        XCTAssertEqual(client.phase, .connected("https://pcm22fkgt6ddvnhl.r.igdrasil.app"))
+        XCTAssertEqual(client.starts, 1)
+
+        // Port change restarts the helper with the new target.
+        client.sync(active: true, port: 8799)
+        wait(2) { client.starts == 2 && client.phase == .connected("https://pcm22fkgt6ddvnhl.r.igdrasil.app") }
+        XCTAssertEqual(client.starts, 2)
+
+        // Turning Remote access off stops the helper.
+        client.sync(active: false, port: 8799)
+        wait(2) { client.phase == .off }
+        XCTAssertEqual(client.phase, .off)
+
+        let args = try String(contentsOfFile: argsFile, encoding: .utf8)
+        XCTAssertTrue(args.contains("--target http://127.0.0.1:8788"))
+        XCTAssertTrue(args.contains("--target http://127.0.0.1:8799"))
+        let log = try String(contentsOfFile: folder + "/logs/relay.log", encoding: .utf8)
+        XCTAssertTrue(log.contains("connected log line"))
+    }
+
+    @MainActor
+    func testStartFailureAndCrashRestart() throws {
+        let failing = try script("echo unauthorized >&2; exit 1")
+        let failedClient = relay(failing, timing: RelayTiming(restart: [0.1], retry: 5, stopGrace: 1, stable: 60))
+        defer { failedClient.quit() }
+        failedClient.start(active: true, port: 8788)
+        failedClient.turn(on: true)
+        wait(2) {
+            if case .failed = failedClient.phase { return true }
+            return false
+        }
+        XCTAssertEqual(failedClient.phase, .failed("unauthorized"))
+
+        let crasher = try script("""
+            echo "https://pcm22fkgt6ddvnhl.r.igdrasil.app"
+            exit 1
+            """)
+        let crashClient = relay(crasher, timing: RelayTiming(restart: [0.1, 0.1], retry: 5, stopGrace: 1, stable: 60))
+        defer { crashClient.quit() }
+        crashClient.start(active: true, port: 8788)
+        crashClient.turn(on: true)
+        wait(2) { crashClient.starts >= 2 }
+        XCTAssertGreaterThanOrEqual(crashClient.starts, 2)
+    }
+
+    @MainActor
+    func testStopsLeftoverOnStart() throws {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer { if sleeper.isRunning { kill(sleeper.processIdentifier, SIGKILL) } }
+        let pid = sleeper.processIdentifier
+        let realStart = try XCTUnwrap(processStart(pid)).started
+
+        defaults.set(Int(pid), forKey: RemoteAccessKey.relayChildPid)
+        defaults.set(realStart, forKey: RemoteAccessKey.relayChildStarted)
+
+        let helper = try script("echo https://pcm22fkgt6ddvnhl.r.igdrasil.app; trap 'exit 0' TERM; while true; do sleep 1; done")
+        // Report parent == 1 (launchd) for the sleeper to simulate an orphan from an earlier crash.
+        let client = relay(helper, lookup: { other in
+            guard let info = processStart(other) else { return nil }
+            return (info.started, other == pid ? 1 : info.parent)
+        })
+        defer { client.quit() }
+        client.start(active: false, port: 8788)
+        wait(2) { !sleeper.isRunning }
+        XCTAssertFalse(sleeper.isRunning)
+    }
+}

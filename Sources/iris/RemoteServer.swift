@@ -10,6 +10,9 @@ enum RemoteAccessKey {
     static let publicURL = "remoteAccessPublicURL"   // empty or unset: OAuth off
     static let childPid = "remoteAccessChildPid"
     static let childStarted = "remoteAccessChildStarted"
+    static let relayOn = "remoteAccessRelayOn"
+    static let relayChildPid = "remoteAccessRelayChildPid"
+    static let relayChildStarted = "remoteAccessRelayChildStarted"
 }
 
 let defaultHTTPLog = "~/Library/Logs/iris-http.log"
@@ -702,7 +705,7 @@ func createIfMissing(_ path: String, _ contents: Data) throws {
 
 /// The log, appended to and never cut; created owner-only with its folder when missing. Only a regular file:
 /// non-blocking, so a FIFO in its place cannot hold the open.
-private func openLog(_ path: String) throws -> FileHandle {
+func openLog(_ path: String) throws -> FileHandle {
     let directory = (path as NSString).deletingLastPathComponent
     try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
     let descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0o600)
