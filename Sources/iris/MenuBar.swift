@@ -1137,18 +1137,18 @@ final class MenuItems {
     }
 
     /// Every row, the apps' and the assistants', titled with its words at the right ending at one stop, so they line
-    /// up: as wide as the menu needs to be, at least its minimum, the header's line, or the widest row whole.
+    /// up: as wide as the menu needs to be, at least its minimum, the header's line, or the widest row whole, up to
+    /// `rowCap`.
     private func titleRows() {
         let apps: [RowWords] = shown?.rows.map { (title: $0.title, detail: $0.detail) } ?? []
-        // A host can be long (up to a redirect URI's 512 bytes): past the cap, its row is cut off, not the menu
-        // widened off the screen.
-        let need = min((apps + assistantsWords).map { rowTitleNeed($0.title, $0.detail) }.max() ?? 0, 480)
+        let rowsWords = Array(zip(rows, apps)) + Array(zip(assistants, assistantsWords))
+        let fitted = rowsWords.map { capped($0.1) }
+        let need = fitted.map { rowTitleNeed($0.title, $0.detail) }.max() ?? 0
         // The header's frame is the menu's width once AppKit has sized it, which never shrinks while the menu is
         // open, so the stop never leaves a gap before the arrows.
         let stop = max(max(menuWidth, headerView.frame.width) - rowTitleEnd(), need)
-        for (item, words) in Array(zip(rows, apps)) + Array(zip(assistants, assistantsWords)) {
-            item.title = words.title
-            item.attributedTitle = rowTitle(words.title, words.detail, stop: stop)
+        for ((item, _), shown) in zip(rowsWords, fitted) {
+            item.attributedTitle = rowTitle(shown.title, shown.detail, stop: stop)
         }
     }
 
@@ -1243,6 +1243,22 @@ func rowTitleNeed(_ title: String, _ detail: String?) -> CGFloat {
     let font = NSFont.menuFont(ofSize: 0)
     func width(_ text: String) -> CGFloat { ceil(NSAttributedString(string: text, attributes: [.font: font]).size().width) }
     return width(title) + (detail.map { 24 + width($0) } ?? 0)
+}
+
+/// The widest a row's words may need, so a long host (a redirect URI may have 512 bytes) cannot widen the menu off
+/// the screen.
+let rowCap: CGFloat = 480
+
+/// A row's words within `rowCap`: a title too long keeps its end, after "…", as a host's end says whose it is.
+@MainActor
+func capped(_ words: RowWords) -> RowWords {
+    var title = words.title
+    var kept = title.count
+    while kept > 1, rowTitleNeed(title, words.detail) > rowCap {
+        kept -= 1
+        title = "…" + words.title.suffix(kept)
+    }
+    return (title: title, detail: words.detail)
 }
 
 /// How much wider than its title's tab stop AppKit makes a menu for an item with a submenu: the title's start, and
