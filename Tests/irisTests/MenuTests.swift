@@ -38,6 +38,18 @@ final class MenuTests: XCTestCase {
     private let usual = ["Calendar: Read & Write", "Reminders: Off", "Notes: Read Only", "Contacts: Read Only"]
     private let blank = ["Calendar: -", "Reminders: -", "Notes: -", "Contacts: -"]
 
+    /// A host too long for the menu keeps its end, which says whose it is; a short one is left whole.
+    @MainActor
+    func testLongHostKeepsItsEnd() {
+        let host = String(repeating: "a", count: 300) + ".claude.ai"
+        let shown = capped((title: host, detail: "Dec 1, 2026 at 3:53 PM"))
+        XCTAssertLessThanOrEqual(rowTitleNeed(shown.title, shown.detail), rowCap)
+        XCTAssertTrue(shown.title.hasPrefix("…"))
+        XCTAssertTrue(shown.title.hasSuffix(".claude.ai"))
+        XCTAssertEqual(shown.detail, "Dec 1, 2026 at 3:53 PM")
+        XCTAssertEqual(capped((title: "claude.ai", detail: "Today")).title, "claude.ai")
+    }
+
     func testBeforeAnAnswer() {
         XCTAssertEqual(shown(.checking), ["Checking…"] + blank)
         XCTAssertEqual(shown(.unknown), ["Remote access unknown"] + blank)
