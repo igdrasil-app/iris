@@ -1,13 +1,20 @@
 import Foundation
 
 // The bundled zero-knowledge TLS-passthrough relay client (`iris-relay-client`), supervised beside `RemoteServer`.
-// Runs only while both Remote access and Iris Relay are on; stops with Remote access or when Iris quits. No AppKit here.
+// Runs only while Iris Relay is on and the switch's own server is on, serving the relay's address; stops otherwise or
+// when Iris quits. No AppKit here.
 
 let defaultRelayLog = "~/Library/Logs/iris-relay.log"
 let defaultRelayStateDir = "~/Library/Application Support/Iris/relay"
 let defaultRelayServer = "control.r.igdrasil.app:443"
 let defaultRelayControl = "control.r.igdrasil.app"
 let defaultRelayDomain = "r.igdrasil.app"
+
+/// Whether an origin is an Iris Relay address, `https://<label>.r.igdrasil.app`.
+func isRelayOrigin(_ origin: String, domain: String = defaultRelayDomain) -> Bool {
+    guard let host = URL(string: origin)?.host else { return false }
+    return host.hasSuffix("." + domain) && !host.dropLast(domain.count + 1).contains(".")
+}
 
 /// Path to the bundled `iris-relay-client` beside the `iris` executable.
 func relayExecutable(beside executable: String) -> String {
@@ -54,6 +61,13 @@ struct RelayTiming {
     var stable: Double = 60
 }
 
+/// Where the relay forwards and the address it must serve: the switch's own server's port, while it is on, and the
+/// public address that server was started with.
+struct RelayTarget: Equatable {
+    var port: Int
+    var origin: String
+}
+
 enum RelayPhase: Equatable {
     case off
     case connecting
@@ -80,7 +94,7 @@ final class RelayClient {
         didSet { if phase != oldValue { changed(phase) } }
     }
     private(set) var starts = 0
-    private var desired: (active: Bool, port: Int) = (false, defaultHTTPPort)
+    private var desired: RelayTarget?
     private var child: RelayChild?
     private var leftover: (identity: ServerIdentity, deadline: DispatchTime)?
     private var next: DispatchWorkItem?
@@ -107,20 +121,17 @@ final class RelayClient {
     var isOn: Bool { defaults.bool(forKey: RemoteAccessKey.relayOn) }
 
     /// At launch: stops a leftover from an earlier run, then reconciles with the current target.
-    func start(active: Bool, port: Int) {
-        desired = (active, port)
+    func start(target: RelayTarget?) {
+        desired = target
         reconcile()
     }
 
-    /// Updates whether the relay should run (Remote access on, not an outside server) and which local port it forwards to.
-    func sync(active: Bool, port: Int) {
-        let wasActive = desired.active
-        desired = (active, port)
-        if !active || !isOn {
-            next?.cancel()
-            next = nil
-            crashes = 0
-        } else if !wasActive {
+    /// Updates where the relay forwards and what it serves; nil, when the switch's own server is not on with a public
+    /// address, stops it.
+    func sync(target: RelayTarget?) {
+        let wasActive = desired != nil
+        desired = target
+        if target == nil || !isOn || !wasActive {
             next?.cancel()
             next = nil
             crashes = 0
@@ -157,7 +168,7 @@ final class RelayClient {
         while child.process.isRunning && DispatchTime.now() < killed { usleep(10_000) }
     }
 
-    private var shouldRun: Bool { isOn && desired.active }
+    private var shouldRun: Bool { isOn && desired != nil }
 
     private func send(_ signal: Int32, to child: RelayChild) {
         let pid = child.process.processIdentifier
@@ -169,8 +180,8 @@ final class RelayClient {
     private func reconcile() {
         guard !quitting, leftover == nil else { return }
         if let child {
-            if (!shouldRun || child.port != desired.port) && !child.stopping { stop(child) }
-            if child.stopping && !child.unidentified { phase = shouldRun ? .connecting : .off }
+            if (!shouldRun || child.target != desired) && !child.stopping { stop(child) }
+            if child.stopping && !child.unidentified && child.refused == nil { phase = shouldRun ? .connecting : .off }
             return
         }
         if let record, stillLeftover(record) {
@@ -183,8 +194,8 @@ final class RelayClient {
             phase = .off
             return
         }
-        guard next == nil else { return }
-        launch(port: desired.port)
+        guard next == nil, let desired else { return }
+        launch(desired)
     }
 
     private var record: ServerIdentity? {
@@ -215,7 +226,7 @@ final class RelayClient {
         schedule(timing.retry)
     }
 
-    private func launch(port: Int) {
+    private func launch(_ target: RelayTarget) {
         guard FileManager.default.isExecutableFile(atPath: executable) else {
             fail("Relay helper not found at \(executable).")
             return
@@ -226,8 +237,9 @@ final class RelayClient {
             "--server", serverAddr,
             "--control", controlHost,
             "--domain", domain,
-            "--target", "http://127.0.0.1:\(port)",
+            "--target", "http://127.0.0.1:\(target.port)",
             "--state-dir", stateDir,
+            "--expect-origin", target.origin,
         ]
         let tokenPath = stateDir + "/enroll-token"
         if FileManager.default.fileExists(atPath: tokenPath) {
@@ -241,7 +253,7 @@ final class RelayClient {
         process.standardOutput = output
         process.standardError = errors
 
-        let child = RelayChild(process: process, port: port)
+        let child = RelayChild(process: process, target: target)
         child.done.enter()
         process.terminationHandler = { [done = child.done] _ in done.leave() }
         do {
@@ -310,6 +322,12 @@ final class RelayClient {
             phase = .failed(unidentifiedRelay)
             return
         }
+        // The helper refuses to start for another address; this is the second check, should it not.
+        guard (try? publicOrigin(url)) == child.target.origin else {
+            child.refused = "the relay came up at \(url), not at the public address \(child.target.origin)"
+            stop(child)
+            return
+        }
         child.readyAt = .now()
         remember(identity)
         phase = .connected(url)
@@ -327,7 +345,9 @@ final class RelayClient {
         guard child === self.child else { return }
         self.child = nil
         let process = child.process
-        if child.unidentified && shouldRun && !quitting {
+        if let reason = child.refused, shouldRun, !quitting {
+            fail(reason)
+        } else if child.unidentified && shouldRun && !quitting {
             fail(unidentifiedRelay)
         } else if quitting || child.stopping || child.unidentified {
             reconcile()
@@ -378,19 +398,20 @@ private let unidentifiedRelay = "could not confirm the relay process, so it was 
 
 private final class RelayChild: @unchecked Sendable {
     let process: Process
-    let port: Int
+    let target: RelayTarget
     let done = DispatchGroup()
     var identity: ServerIdentity?
     var unidentified = false
+    var refused: String?  // why it was stopped after it connected
     var stopping = false
     var readyAt: DispatchTime?
     private let lock = NSLock()
     private var readyLine = false
     private var errorsBeforeReady = Data()
 
-    init(process: Process, port: Int) {
+    init(process: Process, target: RelayTarget) {
         self.process = process
-        self.port = port
+        self.target = target
     }
 
     var isReady: Bool { lock.withLock { readyLine } }

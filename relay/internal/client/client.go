@@ -226,16 +226,23 @@ type storedKey struct {
 	Seed []byte `json:"seed"`
 }
 
+// LoadKey loads the Ed25519 key at path and never creates one: a missing key would be a new address.
+func LoadKey(path string) (ed25519.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var sk storedKey
+	if err := json.Unmarshal(raw, &sk); err != nil || sk.V != 1 || len(sk.Seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("corrupt key file %s", path)
+	}
+	return ed25519.NewKeyFromSeed(sk.Seed), nil
+}
+
 // LoadOrCreateKey loads an Ed25519 key from path, creating one (0600) if missing.
 func LoadOrCreateKey(path string) (ed25519.PrivateKey, error) {
-	if raw, err := os.ReadFile(path); err == nil {
-		var sk storedKey
-		if err := json.Unmarshal(raw, &sk); err != nil || sk.V != 1 || len(sk.Seed) != ed25519.SeedSize {
-			return nil, fmt.Errorf("corrupt key file %s", path)
-		}
-		return ed25519.NewKeyFromSeed(sk.Seed), nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	if key, err := LoadKey(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return key, err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

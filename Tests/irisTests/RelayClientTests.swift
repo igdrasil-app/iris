@@ -39,13 +39,29 @@ final class RelayClientTests: XCTestCase {
         while !done() && DispatchTime.now() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     }
 
-    func testRelayPublicURL() throws {
-        let helper = try script("echo https://pcm22fkgt6ddvnhl.r.igdrasil.app")
-        XCTAssertEqual(try relayPublicURL(executable: helper, stateDir: folder + "/state"),
-                       "https://pcm22fkgt6ddvnhl.r.igdrasil.app")
-        XCTAssertThrowsError(try relayPublicURL(executable: folder + "/missing", stateDir: folder + "/state"))
-        let failing = try script("echo bad key >&2; exit 1")
-        XCTAssertThrowsError(try relayPublicURL(executable: failing, stateDir: folder + "/state"))
+    private let origin = "https://pcm22fkgt6ddvnhl.r.igdrasil.app"
+
+    func testRelayOrigin() {
+        XCTAssertTrue(isRelayOrigin(origin))
+        XCTAssertFalse(isRelayOrigin("https://mac.example.ts.net"))
+        XCTAssertFalse(isRelayOrigin("https://a.b.r.igdrasil.app"))
+        XCTAssertFalse(isRelayOrigin("https://evilr.igdrasil.app"))
+    }
+
+    /// A helper that comes up at another address than the server serves is stopped, never left connected.
+    @MainActor
+    func testRefusesAnotherAddress() throws {
+        let helper = try script("echo https://other0000000000.r.igdrasil.app; trap 'exit 0' TERM; while true; do sleep 1; done")
+        let client = relay(helper, timing: RelayTiming(restart: [0.1], retry: 60, stopGrace: 1, stable: 60))
+        defer { client.quit() }
+        client.turn(on: true)
+        client.start(target: RelayTarget(port: 8788, origin: origin))
+        wait(3) {
+            if case .failed = client.phase { return true }
+            return false
+        }
+        guard case .failed(let reason) = client.phase else { return XCTFail("phase \(client.phase)") }
+        XCTAssertTrue(reason.contains("not at the public address"))
     }
 
     @MainActor
@@ -61,29 +77,32 @@ final class RelayClientTests: XCTestCase {
         let client = relay(helper)
         defer { client.quit() }
 
-        // Stays off while either relayOn or server active is false.
-        client.start(active: true, port: 8788)
+        // Stays off with the toggle on but no target: the switch's own server not on.
+        client.turn(on: true)
+        client.start(target: nil)
+        wait(0.3) { false }
         XCTAssertEqual(client.phase, .off)
         XCTAssertEqual(client.starts, 0)
 
-        client.turn(on: true)
-        wait(2) { client.phase == .connected("https://pcm22fkgt6ddvnhl.r.igdrasil.app") }
-        XCTAssertEqual(client.phase, .connected("https://pcm22fkgt6ddvnhl.r.igdrasil.app"))
+        client.sync(target: RelayTarget(port: 8788, origin: origin))
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
         XCTAssertEqual(client.starts, 1)
 
         // Port change restarts the helper with the new target.
-        client.sync(active: true, port: 8799)
-        wait(2) { client.starts == 2 && client.phase == .connected("https://pcm22fkgt6ddvnhl.r.igdrasil.app") }
+        client.sync(target: RelayTarget(port: 8799, origin: origin))
+        wait(2) { client.starts == 2 && client.phase == .connected(origin) }
         XCTAssertEqual(client.starts, 2)
 
-        // Turning Remote access off stops the helper.
-        client.sync(active: false, port: 8799)
+        // The server stopping, starting again or failing stops the helper.
+        client.sync(target: nil)
         wait(2) { client.phase == .off }
         XCTAssertEqual(client.phase, .off)
 
         let args = try String(contentsOfFile: argsFile, encoding: .utf8)
         XCTAssertTrue(args.contains("--target http://127.0.0.1:8788"))
         XCTAssertTrue(args.contains("--target http://127.0.0.1:8799"))
+        XCTAssertTrue(args.contains("--expect-origin \(origin)"))
         let log = try String(contentsOfFile: folder + "/logs/relay.log", encoding: .utf8)
         XCTAssertTrue(log.contains("connected log line"))
     }
@@ -93,7 +112,7 @@ final class RelayClientTests: XCTestCase {
         let failing = try script("echo unauthorized >&2; exit 1")
         let failedClient = relay(failing, timing: RelayTiming(restart: [0.1], retry: 5, stopGrace: 1, stable: 60))
         defer { failedClient.quit() }
-        failedClient.start(active: true, port: 8788)
+        failedClient.start(target: RelayTarget(port: 8788, origin: origin))
         failedClient.turn(on: true)
         wait(2) {
             if case .failed = failedClient.phase { return true }
@@ -107,7 +126,7 @@ final class RelayClientTests: XCTestCase {
             """)
         let crashClient = relay(crasher, timing: RelayTiming(restart: [0.1, 0.1], retry: 5, stopGrace: 1, stable: 60))
         defer { crashClient.quit() }
-        crashClient.start(active: true, port: 8788)
+        crashClient.start(target: RelayTarget(port: 8788, origin: origin))
         crashClient.turn(on: true)
         wait(2) { crashClient.starts >= 2 }
         XCTAssertGreaterThanOrEqual(crashClient.starts, 2)
@@ -133,7 +152,7 @@ final class RelayClientTests: XCTestCase {
             return (info.started, other == pid ? 1 : info.parent)
         })
         defer { client.quit() }
-        client.start(active: false, port: 8788)
+        client.start(target: nil)
         wait(2) { !sleeper.isRunning }
         XCTAssertFalse(sleeper.isRunning)
     }
