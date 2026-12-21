@@ -90,7 +90,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     /// nor an address the server does not serve.
     private var relayTarget: RelayTarget? {
         guard server.isOn, case .on(let port) = server.status.phase, let served = server.servedPublicURL,
-              served == publicURLNow else { return nil }
+              served == publicURLNow, isRelayOrigin(served) else { return nil }
         return RelayTarget(port: port, origin: served)
     }
 
@@ -483,15 +483,19 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
             return
         }
         let helper = relayExecutable(beside: irisExecutable)
+        let asked = publicURLNow
         onStores({ try relayPublicURL(executable: helper) }) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let url):
+                // An address set meanwhile is the owner's newer word.
+                guard publicURLNow == asked else { return }
                 if let now = publicURLNow, !isRelayOrigin(now) {
                     defaults.set(now, forKey: RemoteAccessKey.publicURLBeforeRelay)
                 }
-                relay.turn(on: true)
+                // The address first, so no helper starts for the one it replaces.
                 applyPublicAddress(url)
+                relay.turn(on: true)
                 relay.sync(target: relayTarget)
             case .failure(let error):
                 showProblem("Couldn't turn on Iris Relay", "\(error)")

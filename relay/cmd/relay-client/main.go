@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -54,8 +55,10 @@ func main() {
 	// Running never creates a key: a new key is a new address, which the public address and the assistants signed in
 	// to it would not follow.
 	priv, err := client.LoadKey(keyPath)
-	if err != nil {
-		logger.Fatalf("load key (turn Iris Relay off and on to make one): %v", err)
+	if errors.Is(err, os.ErrNotExist) {
+		logger.Fatalf("no relay key (turn Iris Relay off and on to make one): %v", err)
+	} else if err != nil {
+		logger.Fatalf("load key: %v", err)
 	}
 	if *expectOrigin != "" && origin(priv) != *expectOrigin {
 		logger.Fatalf("this Mac's relay address is %s, not the public address %s", origin(priv), *expectOrigin)

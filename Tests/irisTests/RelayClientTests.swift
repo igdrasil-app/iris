@@ -41,6 +41,14 @@ final class RelayClientTests: XCTestCase {
 
     private let origin = "https://pcm22fkgt6ddvnhl.r.igdrasil.app"
 
+    func testRelayPublicURL() throws {
+        let helper = try script("echo \(origin)")
+        XCTAssertEqual(try relayPublicURL(executable: helper, stateDir: folder + "/state"), origin)
+        XCTAssertThrowsError(try relayPublicURL(executable: folder + "/missing", stateDir: folder + "/state"))
+        let failing = try script("echo bad key >&2; exit 1")
+        XCTAssertThrowsError(try relayPublicURL(executable: failing, stateDir: folder + "/state"))
+    }
+
     func testRelayOrigin() {
         XCTAssertTrue(isRelayOrigin(origin))
         XCTAssertFalse(isRelayOrigin("https://mac.example.ts.net"))

@@ -345,7 +345,7 @@ final class RelayClient {
         guard child === self.child else { return }
         self.child = nil
         let process = child.process
-        if let reason = child.refused, shouldRun, !quitting {
+        if let reason = child.refused, shouldRun, child.target == desired, !quitting {
             fail(reason)
         } else if child.unidentified && shouldRun && !quitting {
             fail(unidentifiedRelay)
