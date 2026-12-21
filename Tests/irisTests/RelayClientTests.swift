@@ -140,6 +140,44 @@ final class RelayClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(crashClient.starts, 2)
     }
 
+    /// The phase follows the helper: recorded as soon as it starts, connecting again after a drop, connected again on
+    /// the next address line, and failed with the relay's words when it refuses this Mac, even after a connect.
+    @MainActor
+    func testFollowsDropsAndRefusal() throws {
+        let gate = folder + "/gate"
+        let helper = try script("""
+            echo "\(origin)"
+            while [ ! -f "\(gate)-1" ]; do sleep 0.05; done
+            echo disconnected
+            while [ ! -f "\(gate)-2" ]; do sleep 0.05; done
+            echo "\(origin)"
+            while [ ! -f "\(gate)-3" ]; do sleep 0.05; done
+            echo "rejected by the relay: in use by another connection with this key" >&2
+            exit 3
+            """)
+        let client = relay(helper, timing: RelayTiming(restart: [0.1], retry: 60, stopGrace: 1, stable: 60))
+        defer { client.quit() }
+        client.turn(on: true)
+        client.start(target: RelayTarget(port: 8788, origin: origin))
+        XCTAssertNotNil(defaults.object(forKey: RemoteAccessKey.relayChildPid), "recorded at launch")
+
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
+        FileManager.default.createFile(atPath: gate + "-1", contents: nil)
+        wait(2) { client.phase == .connecting }
+        XCTAssertEqual(client.phase, .connecting)
+        FileManager.default.createFile(atPath: gate + "-2", contents: nil)
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
+        FileManager.default.createFile(atPath: gate + "-3", contents: nil)
+        wait(2) {
+            if case .failed = client.phase { return true }
+            return false
+        }
+        XCTAssertEqual(client.phase, .failed("rejected by the relay: in use by another connection with this key"))
+        XCTAssertEqual(client.starts, 1, "a refusal is not restarted at once")
+    }
+
     @MainActor
     func testStopsLeftoverOnStart() throws {
         let sleeper = Process()

@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -24,17 +23,25 @@ import (
 )
 
 type Config struct {
-	ServerAddr  string      // e.g. "control.r.igdrasil.app:443"
-	ControlHost string      // TLS SNI for control connection, e.g. "control.r.igdrasil.app"
-	Domain      string      // e.g. "r.igdrasil.app"
-	TargetURL   *url.URL    // e.g. http://127.0.0.1:8788
+	ServerAddr  string   // e.g. "control.r.igdrasil.app:443"
+	ControlHost string   // TLS SNI for control connection, e.g. "control.r.igdrasil.app"
+	Domain      string   // e.g. "r.igdrasil.app"
+	TargetURL   *url.URL // e.g. http://127.0.0.1:8788
 	PrivateKey  ed25519.PrivateKey
 	EnrollToken string
 	DialTLS     *tls.Config // optional TLS config for dialing control server (nil = system roots)
 	ServeTLS    *tls.Config // TLS config terminating public traffic locally (e.g. autocert.Manager.TLSConfig())
 	Logger      *log.Logger
 	OnConnected func(hostname string)
+	// OnDisconnected is called after every attempt that ends, connected or not, before waiting to try again.
+	OnDisconnected func()
 }
+
+// Rejected is the relay's refusal of this client (a bad token, the key in use by another connection, the relay at
+// capacity): Run returns it instead of trying again.
+type Rejected struct{ Reason string }
+
+func (r *Rejected) Error() string { return "rejected by the relay: " + r.Reason }
 
 type Client struct {
 	cfg      Config
@@ -95,6 +102,14 @@ func (c *Client) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		// A refusal is the relay's answer, not a network fault: retrying at once changes nothing.
+		var rejected *Rejected
+		if errors.As(err, &rejected) {
+			return err
+		}
+		if c.cfg.OnDisconnected != nil {
+			c.cfg.OnDisconnected()
+		}
 		if time.Since(started) > 30*time.Second {
 			attempt = 0
 		}
@@ -110,6 +125,9 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 func (c *Client) runOnce(ctx context.Context) error {
+	// This attempt's own context: whatever ends it also ends its shutdown goroutine, server and session.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	dialTLS := &tls.Config{
 		ServerName: c.cfg.ControlHost,
 		MinVersion: tls.VersionTLS12,
@@ -131,6 +149,10 @@ func (c *Client) runOnce(ctx context.Context) error {
 
 	if err := c.authenticate(rawConn); err != nil {
 		_ = rawConn.Close()
+		var rejected *Rejected
+		if errors.As(err, &rejected) {
+			return err
+		}
 		return fmt.Errorf("auth: %w", err)
 	}
 
@@ -178,8 +200,7 @@ func (c *Client) authenticate(conn net.Conn) error {
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
-	rd := bufio.NewReader(io.LimitReader(conn, proto.MaxHandshakeBytes))
-	line, err := rd.ReadBytes('\n')
+	line, err := proto.ReadLine(conn)
 	if err != nil {
 		return fmt.Errorf("read challenge: %w", err)
 	}
@@ -204,7 +225,7 @@ func (c *Client) authenticate(conn net.Conn) error {
 		return fmt.Errorf("write auth: %w", err)
 	}
 
-	respLine, err := rd.ReadBytes('\n')
+	respLine, err := proto.ReadLine(conn)
 	if err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
@@ -213,7 +234,7 @@ func (c *Client) authenticate(conn net.Conn) error {
 		return fmt.Errorf("parse auth response: %w", err)
 	}
 	if !resp.OK {
-		return fmt.Errorf("rejected: %s", resp.Error)
+		return &Rejected{Reason: resp.Error}
 	}
 	if resp.Hostname != c.hostname {
 		return fmt.Errorf("server assigned unexpected hostname %q", resp.Hostname)

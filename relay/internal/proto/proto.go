@@ -61,10 +61,33 @@ type AuthRequest struct {
 	Token string `json:"token,omitempty"`
 }
 
+// Refusals a client is told instead of OK.
+const (
+	ErrInUse      = "in use by another connection with this key"
+	ErrAtCapacity = "the relay is at capacity"
+)
+
 type AuthResponse struct {
 	OK       bool   `json:"ok"`
 	Hostname string `json:"hostname,omitempty"`
 	Error    string `json:"error,omitempty"`
+}
+
+// ReadLine reads one handshake line byte by byte, never past its newline, so the bytes after it stay on the
+// connection for the multiplexer.
+func ReadLine(r io.Reader) ([]byte, error) {
+	var line []byte
+	b := make([]byte, 1)
+	for len(line) < MaxHandshakeBytes {
+		if _, err := io.ReadFull(r, b); err != nil {
+			return nil, err
+		}
+		if b[0] == '\n' {
+			return line, nil
+		}
+		line = append(line, b[0])
+	}
+	return nil, errors.New("handshake line too long")
 }
 
 // PeekClientHello reads the initial TLS ClientHello without consuming the underlying

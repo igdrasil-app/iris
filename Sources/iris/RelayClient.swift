@@ -240,6 +240,7 @@ final class RelayClient {
             "--target", "http://127.0.0.1:\(target.port)",
             "--state-dir", stateDir,
             "--expect-origin", target.origin,
+            "--exit-on-stdin-eof",
         ]
         let tokenPath = stateDir + "/enroll-token"
         if FileManager.default.fileExists(atPath: tokenPath) {
@@ -247,28 +248,35 @@ final class RelayClient {
         }
         process.arguments = args
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
-        process.standardInput = FileHandle.nullDevice
+        // Its stdin is a pipe only this app writes to: when the app ends, however it ends, the helper reads its end
+        // and exits, so it is never left running behind it.
+        let input = Pipe()
+        process.standardInput = input
         let output = Pipe()
         let errors = Pipe()
         process.standardOutput = output
         process.standardError = errors
 
-        let child = RelayChild(process: process, target: target)
+        let child = RelayChild(process: process, target: target, input: input.fileHandleForWriting)
         child.done.enter()
         process.terminationHandler = { [done = child.done] _ in done.leave() }
         do {
             try process.run()
         } catch {
             child.done.leave()
-            for handle in [output.fileHandleForReading, output.fileHandleForWriting,
+            for handle in [input.fileHandleForReading, input.fileHandleForWriting,
+                           output.fileHandleForReading, output.fileHandleForWriting,
                            errors.fileHandleForReading, errors.fileHandleForWriting] {
                 try? handle.close()
             }
             fail("cannot start \(executable): \(error.localizedDescription)")
             return
         }
+        try? input.fileHandleForReading.close()
         starts += 1
         child.identity = identify(process.processIdentifier)
+        // Recorded now, not once it connects: one that never connects is still stopped at the next launch.
+        if let identity = child.identity { remember(identity) }
         self.child = child
         phase = .connecting
 
@@ -283,9 +291,12 @@ final class RelayClient {
                     let line = String(decoding: buffer[..<newline], as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     buffer.removeSubrange(...newline)
-                    if line.hasPrefix("https://"), !child.isReady {
+                    // The helper's status: its address on every connect, "disconnected" on every drop.
+                    if line.hasPrefix("https://") {
                         child.markReady()
                         DispatchQueue.main.async { MainActor.assumeIsolated { self?.ready(child, url: line) } }
+                    } else if line == "disconnected" {
+                        DispatchQueue.main.async { MainActor.assumeIsolated { self?.dropped(child) } }
                     }
                 }
             }
@@ -298,7 +309,7 @@ final class RelayClient {
                 let chunk = handle.availableData
                 if chunk.isEmpty { break }
                 try? logFile?.write(contentsOf: chunk)
-                child.keepIfEarly(chunk)
+                child.keep(chunk)
             }
         }
         child.done.notify(queue: .main) { [weak self] in
@@ -328,9 +339,15 @@ final class RelayClient {
             stop(child)
             return
         }
-        child.readyAt = .now()
+        if child.readyAt == nil { child.readyAt = .now() }
         remember(identity)
         phase = .connected(url)
+    }
+
+    /// The tunnel dropped and the helper is connecting again.
+    private func dropped(_ child: RelayChild) {
+        guard child === self.child, !child.stopping, child.refused == nil, case .connected = phase else { return }
+        phase = .connecting
     }
 
     private func stop(_ child: RelayChild) {
@@ -351,6 +368,9 @@ final class RelayClient {
             fail(unidentifiedRelay)
         } else if quitting || child.stopping || child.unidentified {
             reconcile()
+        } else if process.terminationReason == .exit, process.terminationStatus == relayRefusedStatus {
+            // The relay refused this Mac, connected before or not: say why, and try again only after a while.
+            fail(child.lastLine ?? "the relay refused this Mac")
         } else if let readyAt = child.readyAt {
             if DispatchTime.now() >= readyAt + timing.stable { crashes = 0 }
             let delay = timing.restart[min(crashes, timing.restart.count - 1)]
@@ -396,6 +416,9 @@ final class RelayClient {
 
 private let unidentifiedRelay = "could not confirm the relay process, so it was asked to stop"
 
+/// `iris-relay-client`'s exit status when the relay refused this Mac (its `exitRejected`).
+let relayRefusedStatus: Int32 = 3
+
 private final class RelayChild: @unchecked Sendable {
     let process: Process
     let target: RelayTarget
@@ -405,25 +428,35 @@ private final class RelayChild: @unchecked Sendable {
     var refused: String?  // why it was stopped after it connected
     var stopping = false
     var readyAt: DispatchTime?
+    let input: FileHandle  // the app's end of the helper's stdin, open while the child is
     private let lock = NSLock()
     private var readyLine = false
     private var errorsBeforeReady = Data()
+    private var errorsTail = Data()
 
-    init(process: Process, target: RelayTarget) {
+    init(process: Process, target: RelayTarget, input: FileHandle) {
         self.process = process
         self.target = target
+        self.input = input
     }
 
-    var isReady: Bool { lock.withLock { readyLine } }
     var early: String { lock.withLock { String(decoding: errorsBeforeReady, as: UTF8.self) } }
+
+    /// The last line it wrote to stderr, which on a refusal is the refusal.
+    var lastLine: String? {
+        let text = lock.withLock { String(decoding: errorsTail, as: UTF8.self) }
+        let line = text.split(whereSeparator: \.isNewline).last.map { $0.trimmingCharacters(in: .whitespaces) }
+        return line?.isEmpty == false ? line : nil
+    }
 
     func markReady() {
         lock.withLock { readyLine = true }
     }
 
-    func keepIfEarly(_ chunk: Data) {
+    func keep(_ chunk: Data) {
         lock.withLock {
             if !readyLine && errorsBeforeReady.count < 65536 { errorsBeforeReady += chunk }
+            errorsTail = (errorsTail + chunk).suffix(4096)
         }
     }
 }

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -174,8 +173,33 @@ func (s *Server) handleControl(conn net.Conn) {
 		return
 	}
 
-	hostname, err := s.authenticate(tlsConn)
+	enc := json.NewEncoder(tlsConn)
+	hostname, err := s.authenticate(tlsConn, enc)
 	if err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	// Decided before OK, so a client told OK really holds the tunnel. A second live client with the same key (a Mac
+	// restored from another's backup, a helper left running) is refused rather than evicting the first, which would
+	// make the two take turns forever; one whose old session no longer answers is a reconnect and replaces it.
+	s.mu.RLock()
+	old := s.tunnels[hostname]
+	full := old == nil && len(s.tunnels) >= s.cfg.MaxTunnels
+	s.mu.RUnlock()
+	if old != nil && alive(old.session) {
+		_ = enc.Encode(proto.AuthResponse{OK: false, Error: proto.ErrInUse})
+		_ = tlsConn.Close()
+		s.cfg.Logger.Printf("tunnel refused: %s in use", hostname)
+		return
+	}
+	if full {
+		_ = enc.Encode(proto.AuthResponse{OK: false, Error: proto.ErrAtCapacity})
+		_ = tlsConn.Close()
+		s.cfg.Logger.Printf("tunnel refused: at capacity (%d)", s.cfg.MaxTunnels)
+		return
+	}
+	if err := enc.Encode(proto.AuthResponse{OK: true, Hostname: hostname}); err != nil {
 		_ = tlsConn.Close()
 		return
 	}
@@ -192,6 +216,16 @@ func (s *Server) handleControl(conn net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
+	// Streams are opened by the server only; one a client opens is closed at once, so it cannot hold memory here.
+	go func() {
+		for {
+			stream, err := session.AcceptStream()
+			if err != nil {
+				return
+			}
+			_ = stream.Close()
+		}
+	}()
 
 	t := &tunnel{
 		session: session,
@@ -199,13 +233,7 @@ func (s *Server) handleControl(conn net.Conn) {
 	}
 
 	s.mu.Lock()
-	old := s.tunnels[hostname]
-	if old == nil && len(s.tunnels) >= s.cfg.MaxTunnels {
-		s.mu.Unlock()
-		_ = session.Close()
-		s.cfg.Logger.Printf("tunnel rejected: at capacity (%d)", s.cfg.MaxTunnels)
-		return
-	}
+	old = s.tunnels[hostname]
 	s.tunnels[hostname] = t
 	s.mu.Unlock()
 	if old != nil {
@@ -224,19 +252,37 @@ func (s *Server) handleControl(conn net.Conn) {
 	s.cfg.Logger.Printf("tunnel disconnected: %s", hostname)
 }
 
-func (s *Server) authenticate(conn net.Conn) (string, error) {
+// alive reports whether a session still answers a ping within a few seconds.
+func alive(session *yamux.Session) bool {
+	if session.IsClosed() {
+		return false
+	}
+	answered := make(chan bool, 1)
+	go func() {
+		_, err := session.Ping()
+		answered <- err == nil
+	}()
+	select {
+	case ok := <-answered:
+		return ok
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+// authenticate checks the client's key and signature and returns its hostname; the caller sends OK or a refusal.
+func (s *Server) authenticate(conn net.Conn, enc *json.Encoder) (string, error) {
 	var nonceBytes [32]byte
 	if _, err := rand.Read(nonceBytes[:]); err != nil {
 		return "", err
 	}
 	nonce := hex.EncodeToString(nonceBytes[:])
 
-	enc := json.NewEncoder(conn)
 	if err := enc.Encode(proto.Challenge{V: proto.Version, Nonce: nonce}); err != nil {
 		return "", err
 	}
 
-	line, err := bufio.NewReader(io.LimitReader(conn, proto.MaxHandshakeBytes)).ReadBytes('\n')
+	line, err := proto.ReadLine(conn)
 	if err != nil {
 		return "", err
 	}
@@ -264,9 +310,6 @@ func (s *Server) authenticate(conn net.Conn) (string, error) {
 	if !ed25519.Verify(pub, proto.SigningPayload(nonce, hostname), req.Sig) {
 		_ = enc.Encode(proto.AuthResponse{OK: false, Error: "signature verification failed"})
 		return "", errors.New("signature verification failed")
-	}
-	if err := enc.Encode(proto.AuthResponse{OK: true, Hostname: hostname}); err != nil {
-		return "", err
 	}
 	return hostname, nil
 }
