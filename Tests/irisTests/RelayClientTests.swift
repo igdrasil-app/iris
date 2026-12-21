@@ -28,9 +28,10 @@ final class RelayClientTests: XCTestCase {
     @MainActor
     private func relay(_ executable: String, timing: RelayTiming = RelayTiming(),
                        lookup: @escaping (pid_t) -> (started: Double, parent: pid_t)? = processStart,
+                       strays: @escaping () -> [ServerIdentity] = { [] },
                        seen: @escaping (RelayPhase) -> Void = { _ in }) -> RelayClient {
         RelayClient(executable: executable, stateDir: folder + "/state", log: folder + "/logs/relay.log",
-                    defaults: defaults, lookup: lookup, timing: timing, changed: seen)
+                    defaults: defaults, lookup: lookup, strays: strays, timing: timing, changed: seen)
     }
 
     @MainActor
@@ -201,5 +202,61 @@ final class RelayClientTests: XCTestCase {
         client.start(target: nil)
         wait(2) { !sleeper.isRunning }
         XCTAssertFalse(sleeper.isRunning)
+    }
+
+    /// A helper an older Iris left unrecorded, its parent now launchd, is stopped before this one starts: it holds the
+    /// key, and the relay would refuse every new one as in use while it runs. Nothing starts until it is gone.
+    @MainActor
+    func testStopsUnrecordedStrayBeforeLaunch() throws {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer { if sleeper.isRunning { kill(sleeper.processIdentifier, SIGKILL) } }
+        let pid = sleeper.processIdentifier
+        let stray = ServerIdentity(pid: pid, started: try XCTUnwrap(processStart(pid)).started)
+        XCTAssertNil(defaults.object(forKey: RemoteAccessKey.relayChildPid))
+
+        let helper = try script("echo \"\(origin)\"; trap 'exit 0' TERM; while true; do sleep 1; done")
+        let client = relay(helper, lookup: { other in
+            guard let info = processStart(other) else { return nil }
+            return (info.started, other == pid ? 1 : info.parent)
+        }, strays: { [stray] })
+        defer { client.quit() }
+        client.turn(on: true)
+        client.start(target: RelayTarget(port: 8788, origin: origin))
+        XCTAssertEqual(client.starts, 0, "not started while the stray runs")
+        wait(2) { !sleeper.isRunning }
+        XCTAssertFalse(sleeper.isRunning)
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
+        XCTAssertEqual(client.starts, 1)
+    }
+
+    /// Only this user's processes at exactly the helper's path whose parent is launchd count as strays; a child of
+    /// this process at that path does not.
+    func testOrphansNeedLaunchdParentAndPath() throws {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer { kill(sleeper.processIdentifier, SIGKILL) }
+        XCTAssertFalse(orphans(of: "/bin/sleep").contains { $0.pid == sleeper.processIdentifier })
+        XCTAssertTrue(orphans(of: folder + "/no-such-helper").isEmpty)
+
+        // A shell that starts one in the background and exits leaves it to launchd.
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!"]
+        let output = Pipe()
+        shell.standardOutput = output
+        try shell.run()
+        shell.waitUntilExit()
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let orphan = try XCTUnwrap(pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { kill(orphan, SIGKILL) }
+        let found = orphans(of: "/bin/sleep").first { $0.pid == orphan }
+        XCTAssertNotNil(found)
+        XCTAssertEqual(found.map { $0.names(pid: orphan, started: processStart(orphan)?.started ?? 0) }, true)
     }
 }

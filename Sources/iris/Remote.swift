@@ -392,14 +392,7 @@ func listenerOptions(executable: String, _ arguments: [String]) -> (port: Int, s
 /// Every `iris mcp --http` running as this user, by port. The kernel gives each process's arguments as they
 /// were passed, separately, so a path with spaces stays one argument; another user's are not readable.
 func runningListeners() throws -> [Listener] {
-    var request = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
-    var size = 0
-    guard sysctl(&request, 4, nil, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
-    // Room for processes started between the two calls.
-    size += 64 * MemoryLayout<kinfo_proc>.stride
-    var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
-    guard sysctl(&request, 4, &processes, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
-    let listeners = processes.prefix(size / MemoryLayout<kinfo_proc>.stride).compactMap { process -> Listener? in
+    let listeners = try userProcesses().compactMap { process -> Listener? in
         let pid = process.kp_proc.p_pid
         guard let (executable, arguments) = processArguments(pid),
               let options = listenerOptions(executable: executable, arguments) else { return nil }
@@ -408,6 +401,32 @@ func runningListeners() throws -> [Listener] {
                         started: Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1e6))
     }
     return listeners.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+}
+
+/// Every process running as this user.
+private func userProcesses() throws -> [kinfo_proc] {
+    var request = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
+    var size = 0
+    guard sysctl(&request, 4, nil, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
+    // Room for processes started between the two calls.
+    size += 64 * MemoryLayout<kinfo_proc>.stride
+    var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
+    guard sysctl(&request, 4, &processes, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
+    return Array(processes.prefix(size / MemoryLayout<kinfo_proc>.stride))
+}
+
+/// Processes of this user running `executable` whose parent is now launchd: left behind by the app that started
+/// them, which has ended. An older Iris recorded its relay helper only once it connected and gave it no pipe to end
+/// with, so one of those is found only this way.
+func orphans(of executable: String) -> [ServerIdentity] {
+    let path = (executable as NSString).resolvingSymlinksInPath
+    return ((try? userProcesses()) ?? []).compactMap { process -> ServerIdentity? in
+        let pid = process.kp_proc.p_pid
+        guard pid > 1, process.kp_eproc.e_ppid == 1, let (running, _) = processArguments(pid),
+              (running as NSString).resolvingSymlinksInPath == path else { return nil }
+        let start = process.kp_proc.p_un.__p_starttime
+        return ServerIdentity(pid: pid, started: Double(start.tv_sec) + Double(start.tv_usec) / 1e6)
+    }
 }
 
 /// The executable path and arguments of a process, or nil when it is gone or not readable.

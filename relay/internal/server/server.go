@@ -42,6 +42,9 @@ type Server struct {
 	suffix  string
 	mu      sync.RWMutex
 	tunnels map[string]*tunnel
+	// pending holds the hostnames between their check and registration; reserved is their count, each holding a slot.
+	pending  map[string]bool
+	reserved int
 }
 
 func New(cfg Config) (*Server, error) {
@@ -66,6 +69,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:     cfg,
 		suffix:  "." + cfg.Domain,
 		tunnels: make(map[string]*tunnel),
+		pending: make(map[string]bool),
 	}, nil
 }
 
@@ -182,21 +186,37 @@ func (s *Server) handleControl(conn net.Conn) {
 
 	// Decided before OK, so a client told OK really holds the tunnel. A second live client with the same key (a Mac
 	// restored from another's backup, a helper left running) is refused rather than evicting the first, which would
-	// make the two take turns forever; one whose old session no longer answers is a reconnect and replaces it.
-	s.mu.RLock()
-	old := s.tunnels[hostname]
-	full := old == nil && len(s.tunnels) >= s.cfg.MaxTunnels
-	s.mu.RUnlock()
-	if old != nil && alive(old.session) {
-		_ = enc.Encode(proto.AuthResponse{OK: false, Error: proto.ErrInUse})
-		_ = tlsConn.Close()
-		s.cfg.Logger.Printf("tunnel refused: %s in use", hostname)
+	// make the two take turns forever; one whose old session no longer answers is a reconnect and replaces it. The
+	// hostname and a slot are reserved under the lock from here until the tunnel is registered, so
+	// two attempts at once can neither both be told OK for one key nor together go over MaxTunnels.
+	s.mu.Lock()
+	if s.pending[hostname] {
+		s.mu.Unlock()
+		s.refuse(enc, tlsConn, hostname, proto.ErrInUse)
 		return
 	}
-	if full {
-		_ = enc.Encode(proto.AuthResponse{OK: false, Error: proto.ErrAtCapacity})
-		_ = tlsConn.Close()
-		s.cfg.Logger.Printf("tunnel refused: at capacity (%d)", s.cfg.MaxTunnels)
+	// A reconnect holds a slot too while pending: its old tunnel may be removed meanwhile, and its slot must not go to
+	// a new key in between.
+	old := s.tunnels[hostname]
+	if old == nil && len(s.tunnels)+s.reserved >= s.cfg.MaxTunnels {
+		s.mu.Unlock()
+		s.refuse(enc, tlsConn, hostname, proto.ErrAtCapacity)
+		return
+	}
+	s.pending[hostname] = true
+	s.reserved++
+	s.mu.Unlock()
+	registered := false
+	defer func() {
+		if !registered {
+			s.mu.Lock()
+			s.release(hostname)
+			s.mu.Unlock()
+		}
+	}()
+
+	if old != nil && alive(old.session) {
+		s.refuse(enc, tlsConn, hostname, proto.ErrInUse)
 		return
 	}
 	if err := enc.Encode(proto.AuthResponse{OK: true, Hostname: hostname}); err != nil {
@@ -235,6 +255,8 @@ func (s *Server) handleControl(conn net.Conn) {
 	s.mu.Lock()
 	old = s.tunnels[hostname]
 	s.tunnels[hostname] = t
+	s.release(hostname)
+	registered = true
 	s.mu.Unlock()
 	if old != nil {
 		_ = old.session.Close()
@@ -250,6 +272,18 @@ func (s *Server) handleControl(conn net.Conn) {
 	s.mu.Unlock()
 	_ = session.Close()
 	s.cfg.Logger.Printf("tunnel disconnected: %s", hostname)
+}
+
+// release ends a reservation; the caller holds s.mu.
+func (s *Server) release(hostname string) {
+	delete(s.pending, hostname)
+	s.reserved--
+}
+
+func (s *Server) refuse(enc *json.Encoder, conn net.Conn, hostname, reason string) {
+	_ = enc.Encode(proto.AuthResponse{OK: false, Error: reason})
+	_ = conn.Close()
+	s.cfg.Logger.Printf("tunnel refused: %s: %s", hostname, reason)
 }
 
 // alive reports whether a session still answers a ping within a few seconds.

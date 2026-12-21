@@ -76,7 +76,8 @@ enum RelayPhase: Equatable {
 }
 
 /// Starts, watches and stops the bundled `iris-relay-client` process while both Remote access and Iris Relay are on.
-/// Like `RemoteServer`, stops any leftover process recorded in an earlier run whose parent is now launchd before starting.
+/// Like `RemoteServer`, stops any leftover process recorded in an earlier run whose parent is now launchd before starting,
+/// and before each start any other at this helper's path whose parent is now launchd.
 @MainActor
 final class RelayClient {
     private let executable: String
@@ -87,6 +88,7 @@ final class RelayClient {
     private let domain: String
     private let defaults: UserDefaults
     private let lookup: (pid_t) -> (started: Double, parent: pid_t)?
+    private let strays: () -> [ServerIdentity]
     private let timing: RelayTiming
     private let changed: (RelayPhase) -> Void
 
@@ -105,6 +107,7 @@ final class RelayClient {
          serverAddr: String = defaultRelayServer, controlHost: String = defaultRelayControl,
          domain: String = defaultRelayDomain, defaults: UserDefaults,
          lookup: @escaping (pid_t) -> (started: Double, parent: pid_t)? = processStart,
+         strays: (() -> [ServerIdentity])? = nil,
          timing: RelayTiming = RelayTiming(), changed: @escaping (RelayPhase) -> Void = { _ in }) {
         self.executable = executable
         self.stateDir = (stateDir as NSString).expandingTildeInPath
@@ -114,6 +117,7 @@ final class RelayClient {
         self.domain = domain
         self.defaults = defaults
         self.lookup = lookup
+        self.strays = strays ?? { orphans(of: executable) }
         self.timing = timing
         self.changed = changed
     }
@@ -195,6 +199,12 @@ final class RelayClient {
             return
         }
         guard next == nil, let desired else { return }
+        // A helper at this path left unrecorded by an Iris that ended holds the key: the relay would refuse this one
+        // as in use for as long as it runs.
+        if let stray = strays().first(where: stillLeftover) {
+            stopLeftover(stray)
+            return
+        }
         launch(desired)
     }
 
@@ -445,7 +455,8 @@ private final class RelayChild: @unchecked Sendable {
     /// The last line it wrote to stderr, which on a refusal is the refusal.
     var lastLine: String? {
         let text = lock.withLock { String(decoding: errorsTail, as: UTF8.self) }
-        let line = text.split(whereSeparator: \.isNewline).last.map { $0.trimmingCharacters(in: .whitespaces) }
+        // The refusal's words come from the relay: shown, but never more than a line's worth.
+        let line = text.split(whereSeparator: \.isNewline).last.map { String($0.trimmingCharacters(in: .whitespaces).prefix(200)) }
         return line?.isEmpty == false ? line : nil
     }
 

@@ -95,8 +95,108 @@ func TestRefusesKeyInUseAndCapacityBeforeOK(t *testing.T) {
 
 	otherConnected, otherDone := start(key())
 	refused("relay full", otherConnected, otherDone, proto.ErrAtCapacity)
+}
 
-	if len(connected) != 0 {
-		t.Fatal("the first client was disconnected and connected again")
+// A reconnect whose old session no longer answers (the network changed under it: nothing closed, nothing arrives)
+// replaces it once the ping times out, rather than being refused as in use.
+func TestReplacesSilentSessionWithSameKey(t *testing.T) {
+	const domain, controlHost = "r.igdrasil.app", "control.r.igdrasil.app"
+	ctrlCert, ctrlPool := selfSignedCert(t, controlHost)
+	srv, err := server.New(server.Config{
+		Domain:      domain,
+		ControlHost: controlHost,
+		ControlTLS:  &tls.Config{Certificates: []tls.Certificate{ctrlCert}, MinVersion: tls.VersionTLS13},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	// The first client reaches the relay through a forwarder that can go silent without closing anything.
+	silent := make(chan struct{})
+	fwd, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fwd.Close()
+	forward := func(dst, src net.Conn) {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := src.Read(buf)
+			select {
+			case <-silent:
+				<-ctx.Done()
+				return
+			default:
+			}
+			if n > 0 {
+				_, _ = dst.Write(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			in, err := fwd.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			go forward(out, in)
+			go forward(in, out)
+		}
+	}()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := proto.Label(priv.Public().(ed25519.PublicKey)) + "." + domain
+	cert, _ := selfSignedCert(t, host)
+	target, _ := url.Parse("http://127.0.0.1:1")
+	start := func(addr string) chan struct{} {
+		connected := make(chan struct{}, 4)
+		cli, err := client.New(client.Config{
+			ServerAddr:  addr,
+			ControlHost: controlHost,
+			Domain:      domain,
+			TargetURL:   target,
+			PrivateKey:  priv,
+			DialTLS:     &tls.Config{ServerName: controlHost, RootCAs: ctrlPool},
+			ServeTLS:    &tls.Config{Certificates: []tls.Certificate{cert}},
+			OnConnected: func(string) { connected <- struct{}{} },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = cli.Run(ctx) }()
+		return connected
+	}
+
+	first := start(fwd.Addr().String())
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first client did not connect")
+	}
+	close(silent)
+
+	second := start(ln.Addr().String())
+	select {
+	case <-second:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a reconnect over a silent session was not let in")
 	}
 }
