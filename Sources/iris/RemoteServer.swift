@@ -11,6 +11,7 @@ enum RemoteAccessKey {
     static let childPid = "remoteAccessChildPid"
     static let childStarted = "remoteAccessChildStarted"
     static let relayOn = "remoteAccessRelayOn"
+    static let publicURLBeforeRelay = "remoteAccessPublicURLBeforeRelay"  // given back when Iris Relay turns off
     static let relayChildPid = "remoteAccessRelayChildPid"
     static let relayChildStarted = "remoteAccessRelayChildStarted"
 }

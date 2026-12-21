@@ -85,10 +85,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         assistantsOffered(server.status, served: server.servedPublicURL, setting: publicURLNow)
     }
 
-    private var relayActive: Bool {
-        guard server.isOn else { return false }
-        if case .outside = server.status.phase { return false }
-        return true
+    /// Where the relay forwards: only while the switch's own server is on, started with the public address set now,
+    /// and to its port, so the relay never publishes a port another program holds while that server starts or failed,
+    /// nor an address the server does not serve.
+    private var relayTarget: RelayTarget? {
+        guard server.isOn, case .on(let port) = server.status.phase, let served = server.servedPublicURL,
+              served == publicURLNow else { return nil }
+        return RelayTarget(port: port, origin: served)
     }
 
     override init() {
@@ -108,7 +111,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         server.start()
-        relay.start(active: relayActive, port: server.port)
+        relay.start(target: relayTarget)
         // Quit Iris, and logging out, end in terminate, which posts this; a server left by any other end is
         // stopped at the next launch.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
@@ -202,7 +205,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     // While the menu is open, what the rows allow is worked out again for the server now running, or not; a
     // closed menu has it worked out when it opens.
     private func serverChanged() {
-        relay.sync(active: relayActive, port: server.port)
+        relay.sync(target: relayTarget)
         showMenu()
         if menuOpen { remoteCheck.start() }
     }
@@ -415,7 +418,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
 
     func toggleRemoteAccess(_ sender: MenuSwitch) {
         server.turn(on: sender.state == .on)
-        relay.sync(active: relayActive, port: server.port)
+        relay.sync(target: relayTarget)
         if sender.state != .on { clearMark() }
         showMenu()
     }
@@ -467,32 +470,46 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
         }
     }
 
-    /// Turns Iris Relay on (deriving this Mac's permanent zero-knowledge relay URL) or off (clearing the public URL).
+    /// Turns Iris Relay on, setting this Mac's relay address as the public address and keeping the one it replaces, or
+    /// off, giving that one back: an address the owner set is never lost to the relay.
     func toggleRelay() {
+        let defaults = UserDefaults.standard
         if relay.isOn {
             relay.turn(on: false)
-            applyPublicAddress(nil)
+            let before = defaults.string(forKey: RemoteAccessKey.publicURLBeforeRelay)
+            defaults.removeObject(forKey: RemoteAccessKey.publicURLBeforeRelay)
+            // Only the relay's own address gives way; one set since, by `defaults write`, stays.
+            if let now = publicURLNow, isRelayOrigin(now) { applyPublicAddress(before) }
             return
         }
         let helper = relayExecutable(beside: irisExecutable)
+        let asked = publicURLNow
         onStores({ try relayPublicURL(executable: helper) }) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let url):
-                relay.turn(on: true)
-                relay.sync(active: relayActive, port: server.port)
+                // An address set meanwhile is the owner's newer word.
+                guard publicURLNow == asked else { return }
+                if let now = publicURLNow, !isRelayOrigin(now) {
+                    defaults.set(now, forKey: RemoteAccessKey.publicURLBeforeRelay)
+                }
+                // The address first, so no helper starts for the one it replaces.
                 applyPublicAddress(url)
+                relay.turn(on: true)
+                relay.sync(target: relayTarget)
             case .failure(let error):
                 showProblem("Couldn't turn on Iris Relay", "\(error)")
             }
         }
     }
 
-    /// Saved, or removed for none; a custom address (or clearing it) turns Iris Relay off.
+    /// Saved, or removed for none; an address the owner sets (or clearing it) turns Iris Relay off, with nothing to
+    /// give back.
     private func setPublicAddress(_ address: String?) {
         let current = UserDefaults.standard.object(forKey: RemoteAccessKey.publicURL)
         if address == nil ? current == nil : address == current as? String { return }
         if relay.isOn { relay.turn(on: false) }
+        UserDefaults.standard.removeObject(forKey: RemoteAccessKey.publicURLBeforeRelay)
         applyPublicAddress(address)
     }
 
