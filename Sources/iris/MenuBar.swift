@@ -90,7 +90,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate, MenuAction
     /// nor an address the server does not serve.
     private var relayTarget: RelayTarget? {
         guard server.isOn, case .on(let port) = server.status.phase, let served = server.servedPublicURL,
-              served == publicURLNow, isRelayOrigin(served) else { return nil }
+              served == publicURLNow else { return nil }
         return RelayTarget(port: port, origin: served)
     }
 
