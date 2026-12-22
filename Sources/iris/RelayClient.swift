@@ -414,6 +414,12 @@ final class RelayClient {
             MainActor.assumeIsolated {
                 guard let self, !self.quitting, let leftover = self.leftover else { return }
                 if self.stillLeftover(identity) {
+                    if DispatchTime.now() > leftover.deadline + 2 {
+                        // Not even SIGKILL ends it (stuck in the kernel): said, and tried again after a while.
+                        self.leftover = nil
+                        self.fail("an earlier relay helper (process \(identity.pid)) could not be stopped")
+                        return
+                    }
                     if DispatchTime.now() > leftover.deadline { kill(identity.pid, SIGKILL) }
                     self.pollLeftover(identity)
                     return

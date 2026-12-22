@@ -42,7 +42,9 @@ type Server struct {
 	suffix  string
 	mu      sync.RWMutex
 	tunnels map[string]*tunnel
-	// pending holds the hostnames between their check and registration; reserved counts those that take a new slot (a new key, not a reconnect).
+	// pending holds the hostnames between their check and registration, each true when it holds a reserved slot;
+	// reserved counts those. A new key holds one from its check; a reconnect from when its old tunnel goes, so the
+	// slot it had is never given to a new key in between.
 	pending  map[string]bool
 	reserved int
 }
@@ -190,7 +192,7 @@ func (s *Server) handleControl(conn net.Conn) {
 	// hostname, and a slot for a new key, are reserved under the lock from here until the tunnel is registered, so
 	// two attempts at once can neither both be told OK for one key nor together go over MaxTunnels.
 	s.mu.Lock()
-	if s.pending[hostname] {
+	if _, deciding := s.pending[hostname]; deciding {
 		// Another attempt with this key is being decided, most likely this client's own earlier one: closed without an
 		// answer, so the client tries again after its usual wait rather than taking it as a refusal.
 		s.mu.Unlock()
@@ -204,7 +206,7 @@ func (s *Server) handleControl(conn net.Conn) {
 		s.refuse(enc, tlsConn, hostname, proto.ErrAtCapacity)
 		return
 	}
-	s.pending[hostname] = true
+	s.pending[hostname] = takesSlot
 	if takesSlot {
 		s.reserved++
 	}
@@ -213,7 +215,7 @@ func (s *Server) handleControl(conn net.Conn) {
 	defer func() {
 		if !registered {
 			s.mu.Lock()
-			s.release(hostname, takesSlot)
+			s.release(hostname)
 			s.mu.Unlock()
 		}
 	}()
@@ -257,15 +259,8 @@ func (s *Server) handleControl(conn net.Conn) {
 
 	s.mu.Lock()
 	old = s.tunnels[hostname]
-	// A reconnect took no slot: if its old tunnel went meanwhile and the relay filled up, it is not let in over the
-	// limit; the client tries again.
-	if !takesSlot && old == nil && len(s.tunnels)+s.reserved >= s.cfg.MaxTunnels {
-		s.mu.Unlock()
-		_ = session.Close()
-		return
-	}
 	s.tunnels[hostname] = t
-	s.release(hostname, takesSlot)
+	s.release(hostname)
 	registered = true
 	s.mu.Unlock()
 	if old != nil {
@@ -278,6 +273,7 @@ func (s *Server) handleControl(conn net.Conn) {
 	s.mu.Lock()
 	if s.tunnels[hostname] == t {
 		delete(s.tunnels, hostname)
+		s.keepSlotForReconnect(hostname)
 	}
 	s.mu.Unlock()
 	_ = session.Close()
@@ -285,10 +281,18 @@ func (s *Server) handleControl(conn net.Conn) {
 }
 
 // release ends a reservation; the caller holds s.mu.
-func (s *Server) release(hostname string, takesSlot bool) {
-	delete(s.pending, hostname)
-	if takesSlot {
+func (s *Server) release(hostname string) {
+	if s.pending[hostname] {
 		s.reserved--
+	}
+	delete(s.pending, hostname)
+}
+
+// keepSlotForReconnect gives a reconnect being decided the slot of its old tunnel, just removed; the caller holds s.mu.
+func (s *Server) keepSlotForReconnect(hostname string) {
+	if holds, deciding := s.pending[hostname]; deciding && !holds {
+		s.pending[hostname] = true
+		s.reserved++
 	}
 }
 

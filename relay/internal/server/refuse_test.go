@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/url"
@@ -198,6 +199,35 @@ func TestReplacesSilentSessionWithSameKey(t *testing.T) {
 	close(silent)
 
 	second := start(ln.Addr().String())
+
+	// While that reconnect is being decided (its ping of the silent session takes up to 5 s), another attempt with
+	// the key is closed without an answer, never refused: it may be the same client trying again.
+	time.Sleep(time.Second)
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{ServerName: controlHost, RootCAs: ctrlPool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	line, err := proto.ReadLine(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ch proto.Challenge
+	if err := json.Unmarshal(line, &ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(conn).Encode(proto.AuthRequest{
+		V:   proto.Version,
+		Pub: priv.Public().(ed25519.PublicKey),
+		Sig: ed25519.Sign(priv, proto.SigningPayload(ch.Nonce, host)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if answer, err := proto.ReadLine(conn); err == nil {
+		t.Fatalf("an attempt while another is decided got an answer: %s", answer)
+	}
+
 	select {
 	case <-second:
 	case <-time.After(10 * time.Second):
