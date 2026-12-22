@@ -233,30 +233,43 @@ final class RelayClientTests: XCTestCase {
         XCTAssertEqual(client.starts, 1)
     }
 
-    /// Only this user's processes at exactly the helper's path whose parent is launchd count as strays; a child of
-    /// this process at that path does not.
-    func testOrphansNeedLaunchdParentAndPath() throws {
+    /// A stray is stopped at launch with Iris Relay off too: left running it could publish its old port.
+    @MainActor
+    func testStopsStrayWhileOff() throws {
         let sleeper = Process()
         sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
         sleeper.arguments = ["30"]
         try sleeper.run()
-        defer { kill(sleeper.processIdentifier, SIGKILL) }
-        XCTAssertFalse(orphans(of: "/bin/sleep").contains { $0.pid == sleeper.processIdentifier })
-        XCTAssertTrue(orphans(of: folder + "/no-such-helper").isEmpty)
+        defer { if sleeper.isRunning { kill(sleeper.processIdentifier, SIGKILL) } }
+        let pid = sleeper.processIdentifier
+        let stray = ServerIdentity(pid: pid, started: try XCTUnwrap(processStart(pid)).started)
+        let client = relay(try script("exit 1"), lookup: { other in
+            guard let info = processStart(other) else { return nil }
+            return (info.started, other == pid ? 1 : info.parent)
+        }, strays: { [stray] })
+        defer { client.quit() }
+        client.start(target: nil)
+        wait(2) { !sleeper.isRunning }
+        XCTAssertFalse(sleeper.isRunning)
+        XCTAssertEqual(client.starts, 0)
+    }
 
-        // A shell that starts one in the background and exits leaves it to launchd.
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-        shell.arguments = ["-c", "/bin/sleep 30 </dev/null >/dev/null 2>&1 & echo $!"]
-        let output = Pipe()
-        shell.standardOutput = output
-        try shell.run()
-        shell.waitUntilExit()
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let orphan = try XCTUnwrap(pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)))
-        defer { kill(orphan, SIGKILL) }
-        let found = orphans(of: "/bin/sleep").first { $0.pid == orphan }
-        XCTAssertNotNil(found)
-        XCTAssertEqual(found.map { $0.names(pid: orphan, started: processStart(orphan)?.started ?? 0) }, true)
+    /// A stray is a relay helper whose parent is launchd using this state folder, from wherever it ran, given its
+    /// folder either way Go reads a flag; not one that is still some app's child, another program, or another key.
+    func testOrphanedRelayHelperRule() {
+        let state = folder + "/state"
+        let helper = "/Applications/Iris.app/Contents/MacOS/iris-relay-client"
+        let moved = NSHomeDirectory() + "/Downloads/Iris.app/Contents/MacOS/iris-relay-client"
+        let args = { (spelling: [String]) in [helper] + spelling + ["--target", "http://127.0.0.1:8788"] }
+        func stray(_ parent: pid_t, _ executable: String, _ arguments: [String]) -> Bool {
+            isOrphanedRelayHelper(parent: parent, executable: executable, arguments: arguments, stateDir: state)
+        }
+        XCTAssertTrue(stray(1, helper, args(["--state-dir", state])))
+        XCTAssertTrue(stray(1, moved, args(["-state-dir=" + state])))
+        XCTAssertFalse(stray(4242, helper, args(["--state-dir", state])))
+        XCTAssertFalse(stray(1, "/bin/sleep", args(["--state-dir", state])))
+        XCTAssertFalse(stray(1, helper, args(["--state-dir", folder + "/other"])))
+        XCTAssertFalse(stray(1, helper, args([])))
+        XCTAssertTrue(orphanedRelayHelpers(stateDir: state).isEmpty)
     }
 }

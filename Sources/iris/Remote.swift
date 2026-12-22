@@ -415,18 +415,42 @@ private func userProcesses() throws -> [kinfo_proc] {
     return Array(processes.prefix(size / MemoryLayout<kinfo_proc>.stride))
 }
 
-/// Processes of this user running `executable` whose parent is now launchd: left behind by the app that started
-/// them, which has ended. An older Iris recorded its relay helper only once it connected and gave it no pipe to end
-/// with, so one of those is found only this way.
-func orphans(of executable: String) -> [ServerIdentity] {
-    let path = (executable as NSString).resolvingSymlinksInPath
+/// Relay helpers of this user using `stateDir` whose parent is now launchd: left behind by an Iris that ended, from
+/// wherever it ran. Found by the key they hold, their state folder, not by path: an older Iris recorded its helper
+/// only once it connected and gave it no pipe to end with, so one of those is found only this way.
+func orphanedRelayHelpers(stateDir: String) -> [ServerIdentity] {
+    let folder = stateDir
+    // The kernel's short name (its first MAXCOMLEN bytes) is checked first: reading a process's arguments costs a
+    // buffer of kern.argmax, too much for every process the user runs.
+    let short = Array("iris-relay-client".utf8.prefix(Int(MAXCOMLEN)))
     return ((try? userProcesses()) ?? []).compactMap { process -> ServerIdentity? in
         let pid = process.kp_proc.p_pid
-        guard pid > 1, process.kp_eproc.e_ppid == 1, let (running, _) = processArguments(pid),
-              (running as NSString).resolvingSymlinksInPath == path else { return nil }
+        var comm = process.kp_proc.p_comm
+        let name = withUnsafeBytes(of: &comm) { Array($0.prefix { $0 != 0 }) }
+        guard pid > 1, name == short, let (running, arguments) = processArguments(pid),
+              isOrphanedRelayHelper(parent: process.kp_eproc.e_ppid, executable: running, arguments: arguments,
+                                    stateDir: folder) else { return nil }
         let start = process.kp_proc.p_un.__p_starttime
         return ServerIdentity(pid: pid, started: Double(start.tv_sec) + Double(start.tv_usec) / 1e6)
     }
+}
+
+/// A relay helper whose parent is launchd and whose `--state-dir` is `stateDir` (symlinks resolved).
+func isOrphanedRelayHelper(parent: pid_t, executable: String, arguments: [String], stateDir: String) -> Bool {
+    guard parent == 1, (executable as NSString).lastPathComponent == "iris-relay-client",
+          let used = relayStateDir(arguments) else { return false }
+    return (used as NSString).resolvingSymlinksInPath == (stateDir as NSString).resolvingSymlinksInPath
+}
+
+/// The `--state-dir` a relay helper was given, in either of Go's flag spellings, with one or two dashes.
+func relayStateDir(_ arguments: [String]) -> String? {
+    for (index, argument) in arguments.enumerated() {
+        for flag in ["--state-dir", "-state-dir"] {
+            if argument == flag, index + 1 < arguments.count { return arguments[index + 1] }
+            if argument.hasPrefix(flag + "=") { return String(argument.dropFirst(flag.count + 1)) }
+        }
+    }
+    return nil
 }
 
 /// The executable path and arguments of a process, or nil when it is gone or not readable.

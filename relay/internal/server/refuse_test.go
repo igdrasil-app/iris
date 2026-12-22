@@ -95,6 +95,10 @@ func TestRefusesKeyInUseAndCapacityBeforeOK(t *testing.T) {
 
 	otherConnected, otherDone := start(key())
 	refused("relay full", otherConnected, otherDone, proto.ErrAtCapacity)
+
+	if len(connected) != 0 {
+		t.Fatal("the first client was disconnected and connected again")
+	}
 }
 
 // A reconnect whose old session no longer answers (the network changed under it: nothing closed, nothing arrives)

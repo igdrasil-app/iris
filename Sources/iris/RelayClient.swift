@@ -77,7 +77,7 @@ enum RelayPhase: Equatable {
 
 /// Starts, watches and stops the bundled `iris-relay-client` process while both Remote access and Iris Relay are on.
 /// Like `RemoteServer`, stops any leftover process recorded in an earlier run whose parent is now launchd before starting,
-/// and before each start any other at this helper's path whose parent is now launchd.
+/// and any other helper using its state folder whose parent is now launchd.
 @MainActor
 final class RelayClient {
     private let executable: String
@@ -117,7 +117,8 @@ final class RelayClient {
         self.domain = domain
         self.defaults = defaults
         self.lookup = lookup
-        self.strays = strays ?? { orphans(of: executable) }
+        let folder = self.stateDir
+        self.strays = strays ?? { orphanedRelayHelpers(stateDir: folder) }
         self.timing = timing
         self.changed = changed
     }
@@ -192,6 +193,12 @@ final class RelayClient {
             stopLeftover(record)
             return
         }
+        // One left unrecorded by an Iris that ended holds the key, whatever the switches say: it could publish its
+        // old port, and the relay would refuse a new helper as in use while it runs.
+        if let stray = strays().first(where: stillLeftover) {
+            stopLeftover(stray)
+            return
+        }
         guard shouldRun else {
             next?.cancel()
             next = nil
@@ -199,12 +206,6 @@ final class RelayClient {
             return
         }
         guard next == nil, let desired else { return }
-        // A helper at this path left unrecorded by an Iris that ended holds the key: the relay would refuse this one
-        // as in use for as long as it runs.
-        if let stray = strays().first(where: stillLeftover) {
-            stopLeftover(stray)
-            return
-        }
         launch(desired)
     }
 
