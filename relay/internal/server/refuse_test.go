@@ -224,8 +224,13 @@ func TestReplacesSilentSessionWithSameKey(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if answer, err := proto.ReadLine(conn); err == nil {
+	answer, err := proto.ReadLine(conn)
+	if err == nil {
 		t.Fatalf("an attempt while another is decided got an answer: %s", answer)
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		t.Fatal("an attempt while another is decided was left hanging, not closed")
 	}
 
 	select {
