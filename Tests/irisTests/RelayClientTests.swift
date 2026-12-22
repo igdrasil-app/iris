@@ -28,9 +28,10 @@ final class RelayClientTests: XCTestCase {
     @MainActor
     private func relay(_ executable: String, timing: RelayTiming = RelayTiming(),
                        lookup: @escaping (pid_t) -> (started: Double, parent: pid_t)? = processStart,
+                       strays: @escaping () -> [ServerIdentity] = { [] },
                        seen: @escaping (RelayPhase) -> Void = { _ in }) -> RelayClient {
         RelayClient(executable: executable, stateDir: folder + "/state", log: folder + "/logs/relay.log",
-                    defaults: defaults, lookup: lookup, timing: timing, changed: seen)
+                    defaults: defaults, lookup: lookup, strays: strays, timing: timing, changed: seen)
     }
 
     @MainActor
@@ -140,6 +141,44 @@ final class RelayClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(crashClient.starts, 2)
     }
 
+    /// The phase follows the helper: recorded as soon as it starts, connecting again after a drop, connected again on
+    /// the next address line, and failed with the relay's words when it refuses this Mac, even after a connect.
+    @MainActor
+    func testFollowsDropsAndRefusal() throws {
+        let gate = folder + "/gate"
+        let helper = try script("""
+            echo "\(origin)"
+            while [ ! -f "\(gate)-1" ]; do sleep 0.05; done
+            echo disconnected
+            while [ ! -f "\(gate)-2" ]; do sleep 0.05; done
+            echo "\(origin)"
+            while [ ! -f "\(gate)-3" ]; do sleep 0.05; done
+            echo "rejected by the relay: in use by another connection with this key" >&2
+            exit 3
+            """)
+        let client = relay(helper, timing: RelayTiming(restart: [0.1], retry: 60, stopGrace: 1, stable: 60))
+        defer { client.quit() }
+        client.turn(on: true)
+        client.start(target: RelayTarget(port: 8788, origin: origin))
+        XCTAssertNotNil(defaults.object(forKey: RemoteAccessKey.relayChildPid), "recorded at launch")
+
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
+        FileManager.default.createFile(atPath: gate + "-1", contents: nil)
+        wait(2) { client.phase == .connecting }
+        XCTAssertEqual(client.phase, .connecting)
+        FileManager.default.createFile(atPath: gate + "-2", contents: nil)
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
+        FileManager.default.createFile(atPath: gate + "-3", contents: nil)
+        wait(2) {
+            if case .failed = client.phase { return true }
+            return false
+        }
+        XCTAssertEqual(client.phase, .failed("rejected by the relay: in use by another connection with this key"))
+        XCTAssertEqual(client.starts, 1, "a refusal is not restarted at once")
+    }
+
     @MainActor
     func testStopsLeftoverOnStart() throws {
         let sleeper = Process()
@@ -163,5 +202,74 @@ final class RelayClientTests: XCTestCase {
         client.start(target: nil)
         wait(2) { !sleeper.isRunning }
         XCTAssertFalse(sleeper.isRunning)
+    }
+
+    /// A helper an older Iris left unrecorded, its parent now launchd, is stopped before this one starts: it holds the
+    /// key, and the relay would refuse every new one as in use while it runs. Nothing starts until it is gone.
+    @MainActor
+    func testStopsUnrecordedStrayBeforeLaunch() throws {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer { if sleeper.isRunning { kill(sleeper.processIdentifier, SIGKILL) } }
+        let pid = sleeper.processIdentifier
+        let stray = ServerIdentity(pid: pid, started: try XCTUnwrap(processStart(pid)).started)
+        XCTAssertNil(defaults.object(forKey: RemoteAccessKey.relayChildPid))
+
+        let helper = try script("echo \"\(origin)\"; trap 'exit 0' TERM; while true; do sleep 1; done")
+        let client = relay(helper, lookup: { other in
+            guard let info = processStart(other) else { return nil }
+            return (info.started, other == pid ? 1 : info.parent)
+        }, strays: { [stray] })
+        defer { client.quit() }
+        client.turn(on: true)
+        client.start(target: RelayTarget(port: 8788, origin: origin))
+        XCTAssertEqual(client.starts, 0, "not started while the stray runs")
+        wait(2) { !sleeper.isRunning }
+        XCTAssertFalse(sleeper.isRunning)
+        wait(2) { client.phase == .connected(origin) }
+        XCTAssertEqual(client.phase, .connected(origin))
+        XCTAssertEqual(client.starts, 1)
+    }
+
+    /// A stray is stopped at launch with Iris Relay off too: left running it could publish its old port.
+    @MainActor
+    func testStopsStrayWhileOff() throws {
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["30"]
+        try sleeper.run()
+        defer { if sleeper.isRunning { kill(sleeper.processIdentifier, SIGKILL) } }
+        let pid = sleeper.processIdentifier
+        let stray = ServerIdentity(pid: pid, started: try XCTUnwrap(processStart(pid)).started)
+        let client = relay(try script("exit 1"), lookup: { other in
+            guard let info = processStart(other) else { return nil }
+            return (info.started, other == pid ? 1 : info.parent)
+        }, strays: { [stray] })
+        defer { client.quit() }
+        client.start(target: nil)
+        wait(2) { !sleeper.isRunning }
+        XCTAssertFalse(sleeper.isRunning)
+        XCTAssertEqual(client.starts, 0)
+    }
+
+    /// A stray is a relay helper whose parent is launchd using this state folder, from wherever it ran, given its
+    /// folder either way Go reads a flag; not one that is still some app's child, another program, or another key.
+    func testOrphanedRelayHelperRule() {
+        let state = folder + "/state"
+        let helper = "/Applications/Iris.app/Contents/MacOS/iris-relay-client"
+        let moved = NSHomeDirectory() + "/Downloads/Iris.app/Contents/MacOS/iris-relay-client"
+        let args = { (spelling: [String]) in [helper] + spelling + ["--target", "http://127.0.0.1:8788"] }
+        func stray(_ parent: pid_t, _ executable: String, _ arguments: [String]) -> Bool {
+            isOrphanedRelayHelper(parent: parent, executable: executable, arguments: arguments, stateDir: state)
+        }
+        XCTAssertTrue(stray(1, helper, args(["--state-dir", state])))
+        XCTAssertTrue(stray(1, moved, args(["-state-dir=" + state])))
+        XCTAssertFalse(stray(4242, helper, args(["--state-dir", state])))
+        XCTAssertFalse(stray(1, "/bin/sleep", args(["--state-dir", state])))
+        XCTAssertFalse(stray(1, helper, args(["--state-dir", folder + "/other"])))
+        XCTAssertFalse(stray(1, helper, args([])))
+        XCTAssertTrue(orphanedRelayHelpers(stateDir: state).isEmpty)
     }
 }

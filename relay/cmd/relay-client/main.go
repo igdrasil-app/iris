@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -32,6 +33,7 @@ func main() {
 	tokenFile := flag.String("token-file", "", "optional file containing enrollment token")
 	printURL := flag.Bool("print-url", false, "print the derived https:// origin for this Mac's key, creating the key if missing, and exit")
 	expectOrigin := flag.String("expect-origin", "", "refuse to run unless this Mac's derived origin is exactly this")
+	exitOnEOF := flag.Bool("exit-on-stdin-eof", false, "exit when stdin closes (the app holds it open while it runs)")
 	flag.Parse()
 
 	logger := log.New(os.Stderr, "iris-relay-client: ", log.LstdFlags)
@@ -86,7 +88,7 @@ func main() {
 	// Build a temporary client first to derive the deterministic hostname for autocert HostPolicy.
 	var c *client.Client
 	mgr := &autocert.Manager{
-		Prompt:     autocert.AcceptTOS,
+		Prompt: autocert.AcceptTOS,
 		HostPolicy: func(_ context.Context, host string) error {
 			if c != nil && strings.EqualFold(host, c.Hostname()) {
 				return nil
@@ -107,9 +109,13 @@ func main() {
 		EnrollToken: enrollToken,
 		ServeTLS:    serveTLS,
 		Logger:      logger,
+		// Stdout is the app's status: the address on every connect, "disconnected" on every drop.
 		OnConnected: func(hostname string) {
 			logger.Printf("connected: https://%s -> %s", hostname, targetURL)
 			fmt.Printf("https://%s\n", hostname)
+		},
+		OnDisconnected: func() {
+			fmt.Println("disconnected")
 		},
 	})
 	if err != nil {
@@ -118,8 +124,25 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	if *exitOnEOF {
+		// The app holds the other end: when it ends, however it ends, so does this helper, never left running.
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+	}
 
 	if err := c.Run(ctx); err != nil {
+		var rejected *client.Rejected
+		if errors.As(err, &rejected) {
+			// The last line, without the log's prefix, is what the app shows.
+			logger.Printf("%v", err)
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(exitRejected)
+		}
 		logger.Fatalf("run: %v", err)
 	}
 }
+
+// exitRejected is the exit status when the relay refused this Mac; the app reads it to show the refusal.
+const exitRejected = 3

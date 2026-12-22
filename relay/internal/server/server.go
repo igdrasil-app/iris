@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -43,6 +42,11 @@ type Server struct {
 	suffix  string
 	mu      sync.RWMutex
 	tunnels map[string]*tunnel
+	// pending holds the hostnames between their check and registration, each true when it holds a reserved slot;
+	// reserved counts those. A new key holds one from its check; a reconnect from when its old tunnel goes, so the
+	// slot it had is never given to a new key in between.
+	pending  map[string]bool
+	reserved int
 }
 
 func New(cfg Config) (*Server, error) {
@@ -67,6 +71,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:     cfg,
 		suffix:  "." + cfg.Domain,
 		tunnels: make(map[string]*tunnel),
+		pending: make(map[string]bool),
 	}, nil
 }
 
@@ -174,8 +179,52 @@ func (s *Server) handleControl(conn net.Conn) {
 		return
 	}
 
-	hostname, err := s.authenticate(tlsConn)
+	enc := json.NewEncoder(tlsConn)
+	hostname, err := s.authenticate(tlsConn, enc)
 	if err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	// Decided before OK, so a client told OK really holds the tunnel. A second live client with the same key (a Mac
+	// restored from another's backup, a helper left running) is refused rather than evicting the first, which would
+	// make the two take turns forever; one whose old session no longer answers is a reconnect and replaces it. The
+	// hostname, and a slot for a new key, are reserved under the lock from here until the tunnel is registered, so
+	// two attempts at once can neither both be told OK for one key nor together go over MaxTunnels.
+	s.mu.Lock()
+	if _, deciding := s.pending[hostname]; deciding {
+		// Another attempt with this key is being decided, most likely this client's own earlier one: closed without an
+		// answer, so the client tries again after its usual wait rather than taking it as a refusal.
+		s.mu.Unlock()
+		_ = tlsConn.Close()
+		return
+	}
+	old := s.tunnels[hostname]
+	takesSlot := old == nil
+	if takesSlot && len(s.tunnels)+s.reserved >= s.cfg.MaxTunnels {
+		s.mu.Unlock()
+		s.refuse(enc, tlsConn, hostname, proto.ErrAtCapacity)
+		return
+	}
+	s.pending[hostname] = takesSlot
+	if takesSlot {
+		s.reserved++
+	}
+	s.mu.Unlock()
+	registered := false
+	defer func() {
+		if !registered {
+			s.mu.Lock()
+			s.release(hostname)
+			s.mu.Unlock()
+		}
+	}()
+
+	if old != nil && alive(old.session) {
+		s.refuse(enc, tlsConn, hostname, proto.ErrInUse)
+		return
+	}
+	if err := enc.Encode(proto.AuthResponse{OK: true, Hostname: hostname}); err != nil {
 		_ = tlsConn.Close()
 		return
 	}
@@ -192,6 +241,16 @@ func (s *Server) handleControl(conn net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
+	// Streams are opened by the server only; one a client opens is closed at once, so it cannot hold memory here.
+	go func() {
+		for {
+			stream, err := session.AcceptStream()
+			if err != nil {
+				return
+			}
+			_ = stream.Close()
+		}
+	}()
 
 	t := &tunnel{
 		session: session,
@@ -199,14 +258,10 @@ func (s *Server) handleControl(conn net.Conn) {
 	}
 
 	s.mu.Lock()
-	old := s.tunnels[hostname]
-	if old == nil && len(s.tunnels) >= s.cfg.MaxTunnels {
-		s.mu.Unlock()
-		_ = session.Close()
-		s.cfg.Logger.Printf("tunnel rejected: at capacity (%d)", s.cfg.MaxTunnels)
-		return
-	}
+	old = s.tunnels[hostname]
 	s.tunnels[hostname] = t
+	s.release(hostname)
+	registered = true
 	s.mu.Unlock()
 	if old != nil {
 		_ = old.session.Close()
@@ -218,25 +273,66 @@ func (s *Server) handleControl(conn net.Conn) {
 	s.mu.Lock()
 	if s.tunnels[hostname] == t {
 		delete(s.tunnels, hostname)
+		s.keepSlotForReconnect(hostname)
 	}
 	s.mu.Unlock()
 	_ = session.Close()
 	s.cfg.Logger.Printf("tunnel disconnected: %s", hostname)
 }
 
-func (s *Server) authenticate(conn net.Conn) (string, error) {
+// release ends a reservation; the caller holds s.mu.
+func (s *Server) release(hostname string) {
+	if s.pending[hostname] {
+		s.reserved--
+	}
+	delete(s.pending, hostname)
+}
+
+// keepSlotForReconnect gives a reconnect being decided the slot of its old tunnel, just removed; the caller holds s.mu.
+func (s *Server) keepSlotForReconnect(hostname string) {
+	if holds, deciding := s.pending[hostname]; deciding && !holds {
+		s.pending[hostname] = true
+		s.reserved++
+	}
+}
+
+func (s *Server) refuse(enc *json.Encoder, conn net.Conn, hostname, reason string) {
+	_ = enc.Encode(proto.AuthResponse{OK: false, Error: reason})
+	_ = conn.Close()
+	s.cfg.Logger.Printf("tunnel refused: %s: %s", hostname, reason)
+}
+
+// alive reports whether a session still answers a ping within a few seconds.
+func alive(session *yamux.Session) bool {
+	if session.IsClosed() {
+		return false
+	}
+	answered := make(chan bool, 1)
+	go func() {
+		_, err := session.Ping()
+		answered <- err == nil
+	}()
+	select {
+	case ok := <-answered:
+		return ok
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+// authenticate checks the client's key and signature and returns its hostname; the caller sends OK or a refusal.
+func (s *Server) authenticate(conn net.Conn, enc *json.Encoder) (string, error) {
 	var nonceBytes [32]byte
 	if _, err := rand.Read(nonceBytes[:]); err != nil {
 		return "", err
 	}
 	nonce := hex.EncodeToString(nonceBytes[:])
 
-	enc := json.NewEncoder(conn)
 	if err := enc.Encode(proto.Challenge{V: proto.Version, Nonce: nonce}); err != nil {
 		return "", err
 	}
 
-	line, err := bufio.NewReader(io.LimitReader(conn, proto.MaxHandshakeBytes)).ReadBytes('\n')
+	line, err := proto.ReadLine(conn)
 	if err != nil {
 		return "", err
 	}
@@ -264,9 +360,6 @@ func (s *Server) authenticate(conn net.Conn) (string, error) {
 	if !ed25519.Verify(pub, proto.SigningPayload(nonce, hostname), req.Sig) {
 		_ = enc.Encode(proto.AuthResponse{OK: false, Error: "signature verification failed"})
 		return "", errors.New("signature verification failed")
-	}
-	if err := enc.Encode(proto.AuthResponse{OK: true, Hostname: hostname}); err != nil {
-		return "", err
 	}
 	return hostname, nil
 }

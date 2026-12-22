@@ -392,14 +392,7 @@ func listenerOptions(executable: String, _ arguments: [String]) -> (port: Int, s
 /// Every `iris mcp --http` running as this user, by port. The kernel gives each process's arguments as they
 /// were passed, separately, so a path with spaces stays one argument; another user's are not readable.
 func runningListeners() throws -> [Listener] {
-    var request = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
-    var size = 0
-    guard sysctl(&request, 4, nil, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
-    // Room for processes started between the two calls.
-    size += 64 * MemoryLayout<kinfo_proc>.stride
-    var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
-    guard sysctl(&request, 4, &processes, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
-    let listeners = processes.prefix(size / MemoryLayout<kinfo_proc>.stride).compactMap { process -> Listener? in
+    let listeners = try userProcesses().compactMap { process -> Listener? in
         let pid = process.kp_proc.p_pid
         guard let (executable, arguments) = processArguments(pid),
               let options = listenerOptions(executable: executable, arguments) else { return nil }
@@ -408,6 +401,56 @@ func runningListeners() throws -> [Listener] {
                         started: Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1e6))
     }
     return listeners.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+}
+
+/// Every process running as this user.
+private func userProcesses() throws -> [kinfo_proc] {
+    var request = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(bitPattern: getuid())]
+    var size = 0
+    guard sysctl(&request, 4, nil, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
+    // Room for processes started between the two calls.
+    size += 64 * MemoryLayout<kinfo_proc>.stride
+    var processes = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
+    guard sysctl(&request, 4, &processes, &size, nil, 0) == 0 else { throw IrisError("cannot list the running processes: \(String(cString: strerror(errno)))") }
+    return Array(processes.prefix(size / MemoryLayout<kinfo_proc>.stride))
+}
+
+/// Relay helpers of this user using `stateDir` whose parent is now launchd: left behind by an Iris that ended, from
+/// wherever it ran. Found by the key they hold, their state folder, not by path: an older Iris recorded its helper
+/// only once it connected and gave it no pipe to end with, so one of those is found only this way.
+func orphanedRelayHelpers(stateDir: String) -> [ServerIdentity] {
+    let folder = stateDir
+    // The kernel's short name (its first MAXCOMLEN bytes) is checked first: reading a process's arguments costs a
+    // buffer of kern.argmax, too much for every process the user runs.
+    let short = Array("iris-relay-client".utf8.prefix(Int(MAXCOMLEN)))
+    return ((try? userProcesses()) ?? []).compactMap { process -> ServerIdentity? in
+        let pid = process.kp_proc.p_pid
+        var comm = process.kp_proc.p_comm
+        let name = withUnsafeBytes(of: &comm) { Array($0.prefix { $0 != 0 }) }
+        guard pid > 1, name == short, let (running, arguments) = processArguments(pid),
+              isOrphanedRelayHelper(parent: process.kp_eproc.e_ppid, executable: running, arguments: arguments,
+                                    stateDir: folder) else { return nil }
+        let start = process.kp_proc.p_un.__p_starttime
+        return ServerIdentity(pid: pid, started: Double(start.tv_sec) + Double(start.tv_usec) / 1e6)
+    }
+}
+
+/// A relay helper whose parent is launchd and whose `--state-dir` is `stateDir` (symlinks resolved).
+func isOrphanedRelayHelper(parent: pid_t, executable: String, arguments: [String], stateDir: String) -> Bool {
+    guard parent == 1, (executable as NSString).lastPathComponent == "iris-relay-client",
+          let used = relayStateDir(arguments) else { return false }
+    return (used as NSString).resolvingSymlinksInPath == (stateDir as NSString).resolvingSymlinksInPath
+}
+
+/// The `--state-dir` a relay helper was given, in either of Go's flag spellings, with one or two dashes.
+func relayStateDir(_ arguments: [String]) -> String? {
+    for (index, argument) in arguments.enumerated() {
+        for flag in ["--state-dir", "-state-dir"] {
+            if argument == flag, index + 1 < arguments.count { return arguments[index + 1] }
+            if argument.hasPrefix(flag + "=") { return String(argument.dropFirst(flag.count + 1)) }
+        }
+    }
+    return nil
 }
 
 /// The executable path and arguments of a process, or nil when it is gone or not readable.
